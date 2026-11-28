@@ -10,6 +10,7 @@ const { BrowserGuard, loadSiteConfig, defaultSiteFile, parseGrantMaxMinutes } = 
 const { parseMaxBytes: parseScreenshotMaxBytes } = require('./browser-screenshot');
 const { CampaignManager } = require('../campaign');
 const { parseAgentMay } = require('../campaign/decisions');
+const { defaultBudgets } = require('../campaign/definition');
 const {
   AuthState,
   generateToken,
@@ -352,9 +353,12 @@ function createServer(options = {}) {
   // bypass, and a typo stops polpo rather than allowing something else.
   const gatewayPermissionModes = parseAllowedPermissionModes(process.env.POLPO_GATEWAY_ALLOWED_PERMISSION_MODES);
   const gatewayApprovals = process.env.POLPO_GATEWAY_APPROVALS === '1';
+  // Budgets for a campaign file without its own; a bad value stops polpo.
+  const campaignBudgets = defaultBudgets(process.env);
   const campaigns = new CampaignManager({
     instanceManager, sessionController, approvals, agentMay,
     gatewayInheritPermissionMode: process.env.POLPO_GATEWAY_INHERIT_PERMISSION_MODE === '1',
+    defaultBudgets: campaignBudgets,
   });
   const loadedCampaigns = campaigns.load();
   if (loadedCampaigns) log.info(`Loaded ${loadedCampaigns} campaign(s); running ones come back paused.`);

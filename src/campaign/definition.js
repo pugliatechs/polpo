@@ -321,6 +321,42 @@ function describeChange(before, after) {
   return out;
 }
 
+// Budgets a campaign file without its own gets, so an unattended loop
+// always stops on its own. No hour limit by default.
+const DEFAULT_TURNS_PER_MILESTONE = 60;
+const DEFAULT_SAME_FAILURE_LIMIT = 4;
+
+function positiveIntFromEnv(env, name, fallback) {
+  const raw = env && env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) throw new Error(name + ' must be a positive integer');
+  return n;
+}
+
+/**
+ * The host's default budgets: POLPO_CAMPAIGN_TURNS_PER_MILESTONE and
+ * POLPO_CAMPAIGN_SAME_FAILURE_LIMIT, else the built-in ones. Throws on a
+ * value that is not a positive integer.
+ */
+function defaultBudgets(env) {
+  return {
+    turns_per_milestone: positiveIntFromEnv(env, 'POLPO_CAMPAIGN_TURNS_PER_MILESTONE', DEFAULT_TURNS_PER_MILESTONE),
+    same_failure_limit: positiveIntFromEnv(env, 'POLPO_CAMPAIGN_SAME_FAILURE_LIMIT', DEFAULT_SAME_FAILURE_LIMIT),
+  };
+}
+
+/** The budgets that apply: the campaign file's, each missing one from the defaults. */
+function effectiveBudgets(definition, defaults) {
+  const own = (definition && definition.budgets) || {};
+  const d = defaults || defaultBudgets({});
+  return {
+    turns_per_milestone: own.turns_per_milestone || d.turns_per_milestone || null,
+    hours_per_milestone: own.hours_per_milestone || d.hours_per_milestone || null,
+    same_failure_limit: own.same_failure_limit || d.same_failure_limit || null,
+  };
+}
+
 /** Cut text to what a decision may carry, saying where the rest is. */
 function capDecisionText(text, rest) {
   if (text.length <= MAX_DECISION_TEXT) return text;
@@ -345,4 +381,9 @@ module.exports = {
   renderDefinition,
   describeChange,
   capDecisionText,
+  formatDuration,
+  DEFAULT_TURNS_PER_MILESTONE,
+  DEFAULT_SAME_FAILURE_LIMIT,
+  defaultBudgets,
+  effectiveBudgets,
 };

@@ -3343,7 +3343,19 @@
     paused: 'paused',
     paused_desk: 'handed back',
     stopped: 'stopped',
+    completed: 'completed',
   };
+
+  var CAMPAIGN_DECISION_TITLES = {
+    definition: 'Approve the campaign file',
+    verdict: 'Milestone verdict',
+    budget: 'Budget reached',
+  };
+
+  /** A campaign that has ended: stopped, or every milestone accepted. */
+  function campaignEnded(c) {
+    return c.status === 'stopped' || c.status === 'completed';
+  }
 
   function loadCampaigns() {
     authFetch('/api/campaigns').then(function (r) { return r.json(); }).then(function (data) {
@@ -3359,7 +3371,7 @@
     if (!inst) return null;
     var found = null;
     campaigns.forEach(function (c) {
-      if (found || c.status === 'stopped') return;
+      if (found || campaignEnded(c)) return;
       if (c.instanceId === inst.id || (c.sessionId && c.sessionId === inst.sessionId)) found = c;
     });
     return found;
@@ -3380,12 +3392,13 @@
 
   function campaignDecisionHtml(c, d) {
     var buttons = d.options.map(function (opt) {
-      var cls = (opt === 'approve' || opt === 'allow' || opt === 'answer') ? 'btn-approve' : 'btn-reject';
+      var cls = (opt === 'approve' || opt === 'allow' || opt === 'answer' || opt === 'accept' || opt === 'continue')
+        ? 'btn-approve' : 'btn-reject';
       return '<button class="btn ' + cls + '" data-campaign-id="' + escapeAttr(c.campaignId) +
         '" data-decision-id="' + escapeAttr(d.decisionId) + '" data-answer="' + escapeAttr(opt) + '">' +
         escapeHtml(opt.charAt(0).toUpperCase() + opt.slice(1)) + '</button>';
     }).join('');
-    return '<div class="campaign-decision"><strong>' + escapeHtml(d.kind === 'definition' ? 'Approve the campaign file' : 'Approval') +
+    return '<div class="campaign-decision"><strong>' + escapeHtml(CAMPAIGN_DECISION_TITLES[d.kind] || 'Approval') +
       '</strong><pre>' + escapeHtml(d.text) + '</pre><div class="campaign-actions">' + buttons + '</div></div>';
   }
 
@@ -3411,12 +3424,12 @@
     if (withDecisions) {
       (c.pendingDecisions || []).forEach(function (d) { html += campaignDecisionHtml(c, d); });
     }
-    if (c.status !== 'stopped') html += campaignControlsHtml(c);
+    if (!campaignEnded(c)) html += campaignControlsHtml(c);
     return html;
   }
 
   function renderCampaigns() {
-    var live = Array.from(campaigns.values()).filter(function (c) { return c.status !== 'stopped'; });
+    var live = Array.from(campaigns.values()).filter(function (c) { return !campaignEnded(c); });
     if (!live.length) {
       $campaignSection.classList.add('hidden');
       $campaignList.innerHTML = '';

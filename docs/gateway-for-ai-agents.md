@@ -558,7 +558,7 @@ This is *advisory only*. The operator may override any inference at any time, an
 
 ## 6d. Campaigns (`/v1/campaigns`, `/v1/decisions`)
 
-A campaign is days of work by one coding session against milestones the operator defined. It waits on **decisions**: approving its campaign file, approving a tool call its agent wants to make. Your job is to be the operator's messenger, not their deputy.
+A campaign is days of work by one coding session against milestones the operator defined. Between decisions polpo keeps the agent working: it runs the milestone's gate after each turn that changed files and sends the agent any failure. It waits on **decisions**: approving its campaign file, approving a tool call its agent wants to make, a **verdict** when a milestone's gate passes (accept, reject, redirect, stop), and a **budget** when the loop paused (continue, redirect, pause). Your job is to be the operator's messenger, not their deputy.
 
 Check `GET /v1/campaigns` first: `control: false` means you can read campaigns but not propose, answer, steer or stop them. Tell the operator the host needs `POLPO_GATEWAY_CAMPAIGN_CONTROL=1`.
 
@@ -596,7 +596,7 @@ When the operator gives you a goal and a repository ("start a campaign to do X i
    Errors: `400 invalid_definition` with `errors` (fix the file with another task and propose again), `404 campaign_file_not_found`, `409 campaign_exists` (that name is taken: pick another name, rewrite, propose again), `400 invalid_cwd`.
 5. **Get it approved.** Put the `definition` decision to the operator as below. polpo renders the file it read, which may differ from your draft: show its text, not your summary, with the first 12 characters of `details.hash`. Nothing runs until they approve, and you never approve it for them.
 
-Then tell them the campaign is active, which milestone it is on, and that the session has been briefed. Its first step is theirs to give, through you (`prompt`, below).
+Then tell them the campaign is active, which milestone it is on, and that the session has been briefed and is working. You hear from it again as decisions.
 
 ### Carrying decisions
 
@@ -610,11 +610,11 @@ Then tell them the campaign is active, which milestone it is on, and that the se
      "relay": { "decidedBy": "user", "userMessage": "<their words, verbatim>" } }
    ```
    `userMessage` is required with `decidedBy: "user"`. For a button tap, send the button's text.
-4. **Never decide for them** what they did not decide. Use `decidedBy: "agent"` only for kinds the host allows (`403 agent_may_not_decide` otherwise); campaign files, approvals and stopping a campaign are always the operator's.
+4. **Never decide for them** what they did not decide. Use `decidedBy: "agent"` only for kinds the host allows (`403 agent_may_not_decide` otherwise); campaign files, approvals, verdicts and stopping a campaign are always the operator's.
 
-Errors: `409 decision_closed` (someone answered first; the body says who and where), `409 decision_superseded` (the campaign moved on; poll again and ask about the new decision), `409 hash_mismatch` (you showed a different version of the campaign file; ask again with the current text).
+Errors: `409 decision_closed` (someone answered first; the body says who and where), `409 decision_superseded` (the campaign moved on; poll again and ask about the new decision), `409 hash_mismatch` (you showed a different version of the campaign file; ask again with the current text), `409 not_active` (the campaign is paused: a verdict or a budget other than `pause` needs it resumed first). A verdict whose files changed since it was asked gets `409 decision_superseded` with `reason: "tree_changed"`: polpo runs the gate again, and a new verdict follows if it passes.
 
-To steer: `POST /v1/campaigns/:id/prompt { text }` sends the operator's correction to the session (`409 session_busy` while it works: wait, do not retry in a loop). `POST /v1/campaigns/:id/gate` runs the milestone's gate; the result appears on `GET /v1/campaigns/:id`. `pause` and `resume` take an optional `relay`; `stop` needs `relay.decidedBy: "user"`.
+To steer: `POST /v1/campaigns/:id/prompt { text }` sends the operator's correction to the session (`409 session_busy` while it works, `409 gate_running` while polpo runs its gate: wait, do not retry in a loop). `POST /v1/campaigns/:id/gate` runs the milestone's gate; the result appears on `GET /v1/campaigns/:id`. `pause` and `resume` take an optional `relay`; `stop` needs `relay.decidedBy: "user"`.
 
 ---
 

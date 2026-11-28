@@ -831,7 +831,7 @@ A decision:
 }
 ```
 
-`text` is plain text under 3,500 characters with secrets filtered: forward it as it is. Phase 1 raises `definition` (approve a new or changed campaign file) and `approval` (the agent waits for a tool approval; it never expires) decisions.
+`text` is plain text under 3,500 characters with secrets filtered: forward it as it is. polpo raises `definition` (approve a new or changed campaign file), `approval` (the agent waits for a tool approval; it never expires), `verdict` (the milestone's gate passed: `accept`, `reject` or `redirect` with text, `stop`) and `budget` (the loop paused: `details.reason` is `turns`, `hours`, `same_failure`, `no_change` or `refusal`; answer `continue`, `redirect` with text, or `pause`) decisions. `GET /v1/campaigns/:id` carries `loop`: turns and work time spent on the milestone against their budgets, identical failures in a row, and `writingBack` while the agent records an accepted milestone. A campaign whose last milestone you accepted is `completed`.
 
 ### Acting (`POLPO_GATEWAY_CAMPAIGN_CONTROL=1`)
 
@@ -846,9 +846,10 @@ A decision:
 
 Rules a caller meets:
 
-- **Attestation.** `relay.decidedBy` is `user` (you answered, the PA relays your words in `relay.userMessage`, required) or `agent` (the PA decided). `definition` and `approval` decisions are always yours: `403 agent_may_not_decide`. The host can let a PA decide `question`, `budget` and `resume` decisions with `POLPO_CAMPAIGN_AGENT_MAY`; polpo refuses to start if that lists anything else.
+- **Attestation.** `relay.decidedBy` is `user` (you answered, the PA relays your words in `relay.userMessage`, required) or `agent` (the PA decided). `definition`, `approval` and `verdict` decisions are always yours: `403 agent_may_not_decide`. The host can let a PA decide `question`, `budget` and `resume` decisions with `POLPO_CAMPAIGN_AGENT_MAY`; polpo refuses to start if that lists anything else.
 - **First answer wins.** `409 decision_closed` carries what was decided, on which channel, by whom.
 - **No stale answers.** `409 decision_superseded` when the campaign moved on (the file changed again, the agent stopped waiting).
+- **Verdicts by tree.** A verdict is tied to the files its gate judged: if they changed since, `409 decision_superseded` (`reason: "tree_changed"`) and polpo gates them again.
 - **Definitions by hash.** Approving a `definition` needs `hash` equal to `details.hash` of the version you showed (`409 hash_mismatch`).
 
 Every action is recorded in the ledger with channel `gateway:<client>` (from `X-Polpo-Client`). Rate limits: 60/min reading, 30/min acting, per token.
@@ -927,6 +928,8 @@ The full reference for the response shape, scoring heuristics, and privacy model
 | `POLPO_GATEWAY_REDACT` | on | `0` stops removing secrets from session content the gateway returns |
 | `POLPO_GATEWAY_CAMPAIGN_CONTROL` | off | `1` lets callers act on campaigns: propose, answer decisions, prompt, run gates, pause, resume, stop |
 | `POLPO_CAMPAIGN_AGENT_MAY` | empty | Decision kinds a PA may decide on its own: any of `question`, `budget`, `resume`. Anything else stops polpo from starting |
+| `POLPO_CAMPAIGN_TURNS_PER_MILESTONE` | 60 | Turns per milestone for a campaign file without its own budget; a value that is not a positive integer stops polpo from starting |
+| `POLPO_CAMPAIGN_SAME_FAILURE_LIMIT` | 4 | Identical gate failures in a row before the loop pauses, for a campaign file without its own budget |
 | `POLPO_SESSION_STALE_MS` | 10 × 60 × 1000 | A Claude session with no transcript activity for this long counts as idle |
 
 ## File Layout (server-side)

@@ -2,10 +2,11 @@
  * Campaigns: long-running work by one held session against milestones
  * and gates you define (Human-Directed Agentic Engineering).
  *
- * This is phase 1 of docs/campaigns.md: the campaign file and its pin,
- * binding to a session, gates run on demand, the ledger, pending
- * decisions on every surface, and tool approvals that wait for you. The
- * inner loop (the driver, budgets, verdicts) is phase 2.
+ * Phase 1 of docs/campaigns.md: the campaign file and its pin, binding
+ * to a session, gates, the ledger, pending decisions on every surface,
+ * and tool approvals that wait for you. Phase 2 (section 9): the loop
+ * that keeps the agent working between your decisions, milestone
+ * verdicts and budgets.
  *
  * Statuses:
  *
@@ -16,6 +17,7 @@
  *   paused_desk          the session was picked up elsewhere (VSCode, a
  *                        terminal, another holder)
  *   stopped              ended; only you can do this
+ *   completed            you accepted the last milestone
  */
 
 'use strict';
@@ -39,6 +41,33 @@ const SESSION_ID_RE = /^[a-zA-Z0-9._-]{1,200}$/;
 
 function fail(error, message, extra) {
   return Object.assign({ ok: false, error, message }, extra || {});
+}
+
+/** A campaign that has ended, stopped by you or completed. */
+function ended(c) {
+  return c.status === 'stopped' || c.status === 'completed';
+}
+
+// The loop's own prompts and decisions (docs/campaigns.md, section 9).
+const FEEDBACK_TAIL_LINES = 200;
+const SIGNATURE_LINES = 20;
+// Turns in a row with no change to the tree: the first gets a reminder,
+// this many pause the loop.
+const NO_CHANGE_LIMIT = 2;
+const VERDICT_OPTIONS = ['accept', 'reject', 'redirect', 'stop'];
+const BUDGET_OPTIONS = ['continue', 'redirect', 'pause'];
+
+/**
+ * What makes two gate failures "the same": the exit code and the last
+ * lines of output, with numbers and hex ids blanked so timings, ports
+ * and hashes do not make every failure look new.
+ */
+function failureSignature(run) {
+  const tail = String(run.tail || '').split('\n').slice(-SIGNATURE_LINES).join('\n')
+    .replace(/\b0x[0-9a-f]+\b/gi, '#')
+    .replace(/\b[0-9a-f]{7,}\b/gi, '#')
+    .replace(/\d+/g, 'N');
+  return def.sha256(String(run.exit) + '|' + (run.timedOut ? 'timeout' : '') + '|' + tail);
 }
 
 /** Where a message in the session came from, as a ledger channel. */
@@ -71,7 +100,7 @@ function modelOf(inst) {
 
 // Fields of a decision's details that identify things polpo matches on;
 // a long random-looking id would otherwise be taken for a secret.
-const DETAIL_IDS = new Set(['hash', 'previousHash', 'instanceId', 'toolUseId']);
+const DETAIL_IDS = new Set(['hash', 'previousHash', 'instanceId', 'toolUseId', 'runId', 'commit', 'treeHash']);
 
 /** Decision details as the gateway shows them: filtered like the text. */
 function filterDetails(details) {
@@ -95,6 +124,10 @@ class CampaignManager extends EventEmitter {
    * @param {boolean} [opts.gatewayInheritPermissionMode] - whether a campaign
    *   proposed through the gateway keeps the session's desk permission mode;
    *   the host's POLPO_GATEWAY_INHERIT_PERMISSION_MODE, as for takeovers
+   * @param {object} [opts.defaultBudgets] - budgets for a campaign file
+   *   without its own (definition.defaultBudgets)
+   * @param {function} [opts.commitsSince] - injectable for tests
+   * @param {function} [opts.now] - injectable clock for tests
    */
   constructor(opts) {
     super();
@@ -104,12 +137,20 @@ class CampaignManager extends EventEmitter {
     this.store = opts.store || new CampaignStore();
     this.agentMay = opts.agentMay || new Set();
     this.gatewayInheritPermissionMode = opts.gatewayInheritPermissionMode === true;
+    this.defaultBudgets = opts.defaultBudgets || def.defaultBudgets({});
     this._runGate = opts.runGate || gateRunner.runGate;
     this._gitState = opts.gitState || gateRunner.gitState;
+    this._commitsSince = opts.commitsSince || gateRunner.commitsSince;
+    this._now = opts.now || (() => Date.now());
     this.campaigns = new Map();
     this._ledgers = new Map();
     this._gates = new Map();
     this._binding = new Set();
+    // Per campaign, in memory only: the turn in progress (whether one
+    // started, when the agent started working, whether you denied
+    // something in it) and whether the loop is handling a turn's end.
+    this._turns = new Map();
+    this._looping = new Set();
     this._lastSeq = 0;
 
     this._listeners = {
@@ -118,6 +159,7 @@ class CampaignManager extends EventEmitter {
       'instance:session_info': (e) => this._onSessionInfo(e),
       'instance:message': (e) => this._onMessage(e),
       'instance:status': (e) => this._onStatus(e),
+      'instance:approval': (e) => this._onApprovalChange(e),
     };
     for (const [ev, fn] of Object.entries(this._listeners)) this.instanceManager.on(ev, fn);
     this._onSettled = (e) => this._onApprovalSettled(e);
@@ -217,12 +259,12 @@ class CampaignManager extends EventEmitter {
     const inst = this.instanceManager.get(instanceId);
     if (!inst || typeof inst.heldBy !== 'string' || inst.heldBy.indexOf('campaign:') !== 0) return null;
     const c = this.campaigns.get(inst.heldBy.slice('campaign:'.length));
-    return c && c.status !== 'stopped' && c.instanceId === instanceId ? c.id : null;
+    return c && !ended(c) && c.instanceId === instanceId ? c.id : null;
   }
 
   _byInstance(instanceId) {
     for (const c of this.campaigns.values()) {
-      if (c.instanceId === instanceId && c.status !== 'stopped') return c;
+      if (c.instanceId === instanceId && !ended(c)) return c;
     }
     return null;
   }
@@ -281,6 +323,7 @@ class CampaignManager extends EventEmitter {
         lastRun: lastRunOf(m.id),
       })) : [],
       gateRunning: c.gateRunning || null,
+      loop: this._describeLoop(c),
       pendingDecisions: this._pending(c).map(decisions.publicDecision),
       ledger: { lastSeq: ledger.lastSeq, chainOk: ledger.ok },
     };
@@ -407,6 +450,8 @@ class CampaignManager extends EventEmitter {
     };
     if (d.kind === 'definition') return this._answerDefinition(c, d, how);
     if (d.kind === 'approval') return this._answerApproval(c, d, how);
+    if (d.kind === 'verdict') return this._answerVerdict(c, d, how);
+    if (d.kind === 'budget') return this._answerBudget(c, d, how);
     return fail('not_supported', 'This kind of decision is not answered here yet.');
   }
 
@@ -532,6 +577,8 @@ class CampaignManager extends EventEmitter {
   _onApprovalSettled(e) {
     const c = this._byInstance(e.instanceId);
     if (!c) return;
+    const settledMeta = e.meta || {};
+    if (!settledMeta.via && !(e.decision && e.decision.behavior === 'allow')) this._turn(c).denied = true;
     const d = this._pending(c, 'approval').find((x) => x.details.instanceId === e.instanceId
       && (!e.toolUseId || !x.details.toolUseId || x.details.toolUseId === e.toolUseId));
     if (!d) return;
@@ -587,7 +634,7 @@ class CampaignManager extends EventEmitter {
    * @returns {boolean} true when the campaign must wait for a definition
    */
   _checkDefinition(c) {
-    if (c.status === 'stopped') return false;
+    if (ended(c)) return false;
     const file = def.resolveCampaignFile(c.cwd, c.file);
     const read = file.ok ? def.readDefinition(file.path) : file;
     if (!read.ok) {
@@ -752,6 +799,8 @@ class CampaignManager extends EventEmitter {
     c.status = 'active';
     c.statusReason = null;
     c.briefing = why;
+    c.loopPrompt = null; // the briefing restates where the work is
+    if (!c.progress || c.progress.milestone !== c.activeMilestone) await this._beginProgress(c);
     this._save(c);
     this._sendBriefing(c);
     return { ok: true };
@@ -765,12 +814,16 @@ class CampaignManager extends EventEmitter {
     const lines = [];
     if (why === 'resume') lines.push('The polpo campaign "' + c.id + '" is resuming after a pause.');
     else if (why === 'changed') lines.push('The campaign file of "' + c.id + '" changed and was approved again.');
+    else if (why === 'next') lines.push('The previous milestone of the polpo campaign "' + c.id + '" was accepted; this is the next one.');
     else lines.push('You are working on the polpo campaign "' + c.id + '".');
     lines.push('Objective: ' + d.objective);
     lines.push('Active milestone ' + m.id + ' (' + (idx + 1) + ' of ' + d.milestones.length + '): ' + m.goal);
     lines.push('It is accepted when: ' + m.accept);
     lines.push('Its gate is `' + def.formatArgv(m.gate.run) + '`. polpo runs the gate itself, outside this session; '
       + 'the milestone is not passed until that run passes and the user accepts it, whatever your own checks say.');
+    lines.push('When a turn of yours ends with changes to the files, polpo runs the gate and sends you its result. '
+      + 'If you are blocked or need a decision from the user, ask with your question tool, which reaches them '
+      + 'wherever they are; a question asked only in your reply is not seen.');
     if (d.constraints && d.constraints.length) {
       lines.push('Constraints:');
       for (const x of d.constraints) lines.push('- ' + x);
@@ -779,7 +832,7 @@ class CampaignManager extends EventEmitter {
       lines.push((why === 'start' ? 'Read these first: ' : 'Read these again: ') + d.read_first.join(', ') + '.');
     }
     lines.push('Do not edit ' + c.file + ' to change the milestones or gates: changing it pauses the campaign until the user approves it again.');
-    lines.push(why === 'start' ? 'Then work on this milestone.' : 'Then continue with this milestone.');
+    lines.push(why === 'start' || why === 'next' ? 'Then work on this milestone.' : 'Then continue with this milestone.');
     return lines.join('\n');
   }
 
@@ -800,7 +853,7 @@ class CampaignManager extends EventEmitter {
   pause(id, meta) {
     const c = this.campaigns.get(id);
     if (!c) return fail('campaign_not_found', 'No such campaign.');
-    if (c.status === 'stopped') return fail('campaign_stopped', 'The campaign has ended.');
+    if (ended(c)) return fail('campaign_stopped', 'The campaign has ended.', { status: c.status });
     if (c.status !== 'active' && c.status !== 'paused_desk') return { ok: true, campaign: this.describe(c) };
     const m = meta || {};
     c.status = 'paused';
@@ -815,7 +868,7 @@ class CampaignManager extends EventEmitter {
   async resume(id, meta) {
     const c = this.campaigns.get(id);
     if (!c) return fail('campaign_not_found', 'No such campaign.');
-    if (c.status === 'stopped') return fail('campaign_stopped', 'The campaign has ended.');
+    if (ended(c)) return fail('campaign_stopped', 'The campaign has ended.', { status: c.status });
     if (c.status === 'active') return { ok: true, campaign: this.describe(c) };
     if (this._checkDefinition(c) || c.status === 'awaiting_definition') {
       return fail('awaiting_definition', 'The campaign file must be approved first.', {
@@ -839,7 +892,7 @@ class CampaignManager extends EventEmitter {
   async stop(id, meta) {
     const c = this.campaigns.get(id);
     if (!c) return fail('campaign_not_found', 'No such campaign.');
-    if (c.status === 'stopped') return { ok: true, campaign: this.describe(c) };
+    if (ended(c)) return { ok: true, campaign: this.describe(c) };
     const m = meta || {};
     const gate = this._gates.get(c.id);
     if (gate) gate.cancel();
@@ -878,10 +931,17 @@ class CampaignManager extends EventEmitter {
     if (inst.status === 'busy' || inst.status === 'waiting') {
       return fail('session_busy', 'The agent is still working. Send this once it is idle.', { status: inst.status });
     }
+    if (this._gates.has(c.id) || c.gateRunning) {
+      return fail('gate_running', 'polpo is running the gate on the current files. Send this once it has finished.');
+    }
     let full = text;
     if (c.briefing) {
       full = this.briefing(c, c.briefing) + '\n\n' + text;
       c.briefing = null;
+      this._save(c);
+    } else if (c.loopPrompt) {
+      full = c.loopPrompt + '\n\n' + text;
+      c.loopPrompt = null;
       this._save(c);
     }
     const m = meta || {};
@@ -900,7 +960,7 @@ class CampaignManager extends EventEmitter {
   runGate(id, opts, meta) {
     const c = this.campaigns.get(id);
     if (!c) return fail('campaign_not_found', 'No such campaign.');
-    if (c.status === 'stopped') return fail('campaign_stopped', 'The campaign has ended.');
+    if (ended(c)) return fail('campaign_stopped', 'The campaign has ended.', { status: c.status });
     if (!c.definition) return fail('awaiting_definition', 'The campaign file must be approved first.');
     if (this._checkDefinition(c)) return fail('campaign_changed', 'The campaign file changed; it must be approved again first.');
     if (this._gates.has(c.id) || c.gateRunning) return fail('gate_running', 'A gate is already running for this campaign.');
@@ -911,15 +971,35 @@ class CampaignManager extends EventEmitter {
     if (inst && (inst.status === 'busy' || inst.status === 'waiting')) {
       return fail('session_busy', 'The agent is changing the tree right now. Run the gate once it is idle.');
     }
-    const runId = 'g' + Date.now().toString(36);
     const channel = (meta && meta.channel) || 'dashboard';
+    const started = this._startGate(c, m, channel, inst);
+    started.done.then((run) => {
+      if (run) this._afterGateRun(c, run, { loop: false });
+    }).catch((err) => {
+      log.error('Campaign ' + c.id + ': gate failed to run:', err && err.message);
+    });
+    return { ok: true, run: started.run };
+  }
+
+  /**
+   * Start a gate run. The caller has checked the campaign may run one.
+   * @returns {{run: object, done: Promise<?object>}} done resolves to the
+   *   finished run, or null if it could not run
+   */
+  _startGate(c, m, channel, inst) {
+    const runId = 'g' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     c.gateRunning = { runId, milestone: m.id, startedAt: new Date().toISOString(), channel };
     this._gates.set(c.id, { cancel() {} });
     this._save(c);
-    this._executeGate(c, m, runId, channel, inst).catch((err) => {
+    const run = c.gateRunning;
+    const done = this._executeGate(c, m, runId, channel, inst).catch((err) => {
       log.error('Campaign ' + c.id + ': gate failed to run:', err && err.message);
+      c.gateRunning = null;
+      this._gates.delete(c.id);
+      this._save(c);
+      return null;
     });
-    return { ok: true, run: c.gateRunning };
+    return { run, done };
   }
 
   async _executeGate(c, m, runId, channel, inst) {
@@ -1034,12 +1114,507 @@ class CampaignManager extends EventEmitter {
     this._record(c, 'prompt', channel, { text: typeof msg.content === 'string' ? msg.content : '' });
   }
 
+  /**
+   * The session's status drives the loop. A turn has ended when the
+   * session goes idle after it was busy, with no background work left.
+   */
   _onStatus(e) {
-    if (e.status !== 'idle') return;
     const c = this._byInstance(e.id);
     if (!c) return;
+    const t = this._turn(c);
+    if (e.status === 'busy') {
+      t.started = true;
+      if (t.busySince === null && !t.waiting) t.busySince = this._now();
+      return;
+    }
+    if (e.status !== 'idle') return;
+    this._addWork(c, t);
+    t.waiting = false;
     if (c.definition && this._checkDefinition(c)) return;
+    if (e.backgroundTasks) return; // the agent goes on by itself when that work ends
+    const turnEnded = t.started;
+    const denied = t.denied;
+    t.started = false;
+    t.denied = false;
+    if (c.briefing) {
+      this._sendBriefing(c);
+      return;
+    }
+    if (c.loopPrompt) {
+      this._sendLoopPrompt(c);
+      return;
+    }
+    if (!turnEnded) return;
+    this._afterTurn(c, { stopReason: e.stopReason || null, denied }).catch((err) => {
+      log.error('Campaign ' + c.id + ': the loop failed after a turn:', err && err.message);
+    });
+  }
+
+  /** Time waiting on an approval is not work: stop the clock while it waits. */
+  _onApprovalChange(e) {
+    const c = this._byInstance(e.id);
+    if (!c) return;
+    const t = this._turn(c);
+    if (e.approval) {
+      this._addWork(c, t);
+      t.waiting = true;
+    } else {
+      t.waiting = false;
+      if (t.started && t.busySince === null) t.busySince = this._now();
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // The loop (docs/campaigns.md, section 9)
+  // ------------------------------------------------------------------
+
+  _turn(c) {
+    let t = this._turns.get(c.id);
+    if (!t) {
+      t = { started: false, busySince: null, waiting: false, denied: false };
+      this._turns.set(c.id, t);
+    }
+    return t;
+  }
+
+  _addWork(c, t) {
+    if (t.busySince === null) return;
+    if (c.progress) c.progress.workMs += Math.max(0, this._now() - t.busySince);
+    t.busySince = null;
+  }
+
+  _budgets(c) {
+    return def.effectiveBudgets(c.definition, this.defaultBudgets);
+  }
+
+  _activeMilestoneOf(c) {
+    const ms = c.definition ? c.definition.milestones : [];
+    const idx = ms.findIndex((m) => m.id === c.activeMilestone);
+    return { m: idx === -1 ? null : ms[idx], idx, count: ms.length };
+  }
+
+  /** Start counting a milestone: its budgets and the tree it starts from. */
+  async _beginProgress(c) {
+    let git = { commit: null, dirty: false, treeHash: null };
+    try {
+      git = await this._gitState(c.cwd);
+    } catch { /* not readable: every later state counts as a change */ }
+    c.progress = {
+      milestone: c.activeMilestone,
+      startedAt: new Date(this._now()).toISOString(),
+      startCommit: git.commit,
+      tree: { commit: git.commit, treeHash: git.treeHash },
+      turns: 0,
+      turnsBase: 0,
+      workMs: 0,
+      workBase: 0,
+      noChange: 0,
+      failure: null,
+    };
+  }
+
+  /** The budget spent, if one is: 'turns' or 'hours'. */
+  _spentBudget(c) {
+    const p = c.progress;
+    const b = this._budgets(c);
+    if (b.turns_per_milestone && p.turns - p.turnsBase >= b.turns_per_milestone) return 'turns';
+    if (b.hours_per_milestone && p.workMs - p.workBase >= b.hours_per_milestone * 3600 * 1000) return 'hours';
+    return null;
+  }
+
+  /** The session, when the loop may act for the campaign now; else null. */
+  _loopInstance(c) {
+    if (c.status !== 'active' || !c.definition) return null;
+    const inst = c.instanceId ? this.instanceManager.get(c.instanceId) : null;
+    if (!inst || inst.heldBy !== this._heldBy(c)) return null;
+    if (this._pending(c, 'verdict').length || this._pending(c, 'budget').length) return null;
+    if (this._gates.has(c.id) || c.gateRunning) return null;
+    return inst;
+  }
+
+  async _afterTurn(c, turn) {
+    if (this._looping.has(c.id)) return;
+    this._looping.add(c.id);
+    try {
+      await this._handleTurnEnd(c, turn);
+    } finally {
+      this._looping.delete(c.id);
+    }
+  }
+
+  async _handleTurnEnd(c, turn) {
+    if (!this._loopInstance(c)) return;
+    if (!c.progress || c.progress.milestone !== c.activeMilestone) await this._beginProgress(c);
+    const p = c.progress;
+    p.turns += 1;
+    if (c.writeBack) {
+      await this._advance(c);
+      return;
+    }
+    if (turn.stopReason === 'refusal') {
+      this._raiseBudget(c, 'refusal');
+      return;
+    }
+    let git;
+    try {
+      git = await this._gitState(c.cwd);
+    } catch {
+      git = { commit: null, dirty: false, treeHash: null };
+    }
+    if (!this._loopInstance(c)) {
+      this._save(c);
+      return;
+    }
+    const changed = git.commit !== p.tree.commit || git.treeHash !== p.tree.treeHash;
+    p.tree = { commit: git.commit, treeHash: git.treeHash };
+    if (!changed) {
+      // You denied something in this turn: what comes next is your call.
+      if (turn.denied) {
+        this._save(c);
+        return;
+      }
+      p.noChange += 1;
+      if (p.noChange >= NO_CHANGE_LIMIT) {
+        this._raiseBudget(c, 'no_change');
+        return;
+      }
+      const spent = this._spentBudget(c);
+      if (spent) {
+        this._raiseBudget(c, spent);
+        return;
+      }
+      this._sendLoopPrompt(c, this._reminder(c));
+      return;
+    }
+    p.noChange = 0;
+    await this._gateNow(c);
+  }
+
+  /** Run the active milestone's gate for the loop, and act on the result. */
+  async _gateNow(c) {
+    const inst = this._loopInstance(c);
+    if (!inst || inst.status === 'busy' || inst.status === 'waiting') return;
+    const { m } = this._activeMilestoneOf(c);
+    if (!m) return;
+    const run = await this._startGate(c, m, 'polpo', inst).done;
+    if (run) await this._afterGateRun(c, run, { loop: true });
+  }
+
+  /**
+   * After any gate run of the active milestone: a pass asks for your
+   * verdict; for the loop, a failure goes back to the agent, unless a
+   * budget is spent.
+   */
+  async _afterGateRun(c, run, how) {
+    const p = c.progress;
+    if (p && run.milestone === p.milestone) p.workMs += run.durationMs || 0;
+    if (c.status !== 'active' || run.milestone !== c.activeMilestone) {
+      this._save(c);
+      return;
+    }
+    if (run.passed) {
+      if (!this._pending(c, 'verdict').length && !c.writeBack) await this._raiseVerdict(c, run);
+      else this._save(c);
+      return;
+    }
+    if (!how.loop || !p || !this._loopInstance(c)) {
+      this._save(c);
+      return;
+    }
+    const sig = failureSignature(run);
+    p.failure = p.failure && p.failure.signature === sig
+      ? { signature: sig, count: p.failure.count + 1, runId: run.runId }
+      : { signature: sig, count: 1, runId: run.runId };
+    const limit = this._budgets(c).same_failure_limit;
+    if (limit && p.failure.count >= limit) {
+      this._raiseBudget(c, 'same_failure', run);
+      return;
+    }
+    const spent = this._spentBudget(c);
+    if (spent) {
+      this._raiseBudget(c, spent, run);
+      return;
+    }
+    this._sendLoopPrompt(c, this._feedback(c, run));
+  }
+
+  /**
+   * A prompt from the loop: sent now if the session can take it, else
+   * kept and sent when it is next idle.
+   */
+  _sendLoopPrompt(c, text) {
+    if (text !== undefined) c.loopPrompt = text;
+    const inst = c.instanceId ? this.instanceManager.get(c.instanceId) : null;
+    if (!c.loopPrompt || c.status !== 'active' || !inst || inst.heldBy !== this._heldBy(c)
+      || inst.status === 'busy' || inst.status === 'waiting') {
+      this._save(c);
+      return;
+    }
+    const pending = c.loopPrompt;
+    c.loopPrompt = null;
+    const out = this.sessionController.sendPrompt(inst.id, pending, { source: 'polpo', requireDelivery: true });
+    if (!out.ok) {
+      c.loopPrompt = pending;
+      log.warn('Campaign ' + c.id + ': prompt not delivered: ' + out.error);
+    }
+    this._save(c);
+  }
+
+  _exitText(run) {
+    if (run.timedOut) return 'it timed out';
+    if (run.error) return 'it could not run: ' + run.error;
+    return 'exit code ' + run.exit + (run.signal ? ', signal ' + run.signal : '');
+  }
+
+  /** What the agent is sent when the gate fails. */
+  _feedback(c, run) {
+    const { m } = this._activeMilestoneOf(c);
+    let tail = String(run.tail || '').split('\n').slice(-FEEDBACK_TAIL_LINES).join('\n');
+    if (tail.length > MAX_PROMPT_CHARS - 2000) tail = tail.slice(-(MAX_PROMPT_CHARS - 2000));
+    return [
+      'polpo ran the gate of milestone ' + m.id + ', `' + run.gate + '`, on your changes. It failed: '
+        + this._exitText(run) + '.',
+      'Its last lines:',
+      '```',
+      tail,
+      '```',
+      'Find the cause, fix it and go on with the milestone: ' + m.goal,
+    ].join('\n');
+  }
+
+  /** What the agent is sent after a turn that changed nothing. */
+  _reminder(c) {
+    const { m } = this._activeMilestoneOf(c);
+    return [
+      'Your last turn ended without changing any file. The active milestone is ' + m.id + ': ' + m.goal,
+      'It is accepted when: ' + m.accept,
+      'Continue with it. If you are blocked or need a decision from the user, ask with your question tool.',
+    ].join('\n');
+  }
+
+  async _raiseVerdict(c, run) {
+    const { m, idx, count } = this._activeMilestoneOf(c);
+    const p = c.progress || {};
+    let commits = [];
+    try {
+      commits = await this._commitsSince(c.cwd, p.startCommit);
+    } catch { /* shown as none */ }
+    const lines = [
+      'Milestone ' + m.id + ' (' + (idx + 1) + ' of ' + count + ') of campaign ' + c.id + ' passed its gate. Is it done?',
+      'Goal: ' + m.goal,
+      'Accepted when: ' + m.accept,
+      'Gate `' + run.gate + '` passed in ' + def.formatDuration(Math.max(1, Math.round((run.durationMs || 0) / 1000)))
+        + ' on ' + (run.commit ? 'commit ' + run.commit.slice(0, 12) : 'no commit')
+        + (run.dirty ? ', with uncommitted changes' : '') + '.',
+    ];
+    if (commits.length) {
+      lines.push('Commits since the milestone started:');
+      for (const x of commits) lines.push('- ' + x);
+    } else {
+      lines.push('No commits since the milestone started.');
+    }
+    if (run.pinnedChanged && run.pinnedChanged.length) {
+      lines.push('Pinned paths changed since the campaign was approved: ' + run.pinnedChanged.join(', ') + '.');
+    }
+    lines.push('Accept it, reject it with what is wrong, redirect it, or stop the campaign.');
+    return this._raise(c, 'verdict', {
+      milestone: m.id,
+      text: lines.join('\n'),
+      options: VERDICT_OPTIONS.slice(),
+      needsText: { reject: 'what is wrong', redirect: 'what to do instead' },
+      details: {
+        runId: run.runId,
+        commit: run.commit,
+        treeHash: run.treeHash,
+        dirty: !!run.dirty,
+        commits,
+        pinnedChanged: run.pinnedChanged || [],
+      },
+    });
+  }
+
+  async _answerVerdict(c, d, how) {
+    const relay = { decidedBy: how.decidedBy, userMessage: how.userMessage };
+    if (how.answer === 'stop') {
+      this._close(c, d, how);
+      this._record(c, 'verdict', how.channel, Object.assign({
+        decisionId: d.decisionId, milestone: d.milestone, verdict: 'stop', runId: d.details.runId, reason: how.text || null,
+      }, relay));
+      const out = await this.stop(c.id, Object.assign({ channel: how.channel, text: how.text }, relay));
+      return out.ok ? { ok: true, decision: decisions.publicDecision(d), campaign: out.campaign } : out;
+    }
+    if (c.status !== 'active') {
+      return fail('not_active', 'The campaign is ' + c.status + '; resume it first.', { status: c.status });
+    }
+    let git = null;
+    try {
+      git = await this._gitState(c.cwd);
+    } catch { /* compared only when readable */ }
+    if (d.status !== 'pending') return decisions.checkAnswer(d, how, this.agentMay); // answered meanwhile
+    if (git && (git.commit !== d.details.commit || git.treeHash !== d.details.treeHash)) {
+      this._supersede(c, d, 'tree_changed');
+      this._save(c);
+      this._gateNow(c).catch((err) => log.error('Campaign ' + c.id + ': gate failed to run:', err && err.message));
+      return fail('decision_superseded',
+        'The files changed since this verdict was asked; polpo runs the gate again on what is there now.',
+        { reason: 'tree_changed' });
+    }
+    this._close(c, d, how);
+    this._record(c, 'verdict', how.channel, Object.assign({
+      decisionId: d.decisionId, milestone: d.milestone, verdict: how.answer, runId: d.details.runId,
+      commit: d.details.commit, reason: how.text || null,
+    }, relay));
+    const p = c.progress;
+    const { m, idx, count } = this._activeMilestoneOf(c);
+    if (how.answer === 'accept') {
+      c.writeBack = m.id;
+      const last = idx === count - 1;
+      this._sendLoopPrompt(c, [
+        'The user accepted milestone ' + m.id + '.',
+        'Before ' + (last ? 'the campaign ends' : 'the next milestone starts') + ', write the decisions and '
+          + 'requirements this milestone settled back into the documents, the plan and the regression tests, '
+          + 'and commit them.',
+        'Say when you are done: polpo then ' + (last ? 'ends the campaign, as this was its last milestone.' : 'starts the next milestone.'),
+      ].join('\n'));
+    } else if (how.answer === 'reject') {
+      if (p) {
+        p.failure = null;
+        p.noChange = 0;
+      }
+      this._sendLoopPrompt(c, [
+        'The user rejected milestone ' + m.id + ' as not done, although its gate passed:',
+        how.text,
+        'Fix this. Add a check that fails on it to what the gate runs, so it cannot pass this way again, then go on.',
+      ].join('\n'));
+    } else {
+      if (p) p.noChange = 0;
+      this._sendLoopPrompt(c, 'The user redirects milestone ' + m.id + ':\n' + how.text);
+    }
+    return { ok: true, decision: decisions.publicDecision(d), campaign: this.describe(c) };
+  }
+
+  /** After the write-back turn of an accepted milestone: the next one, or the end. */
+  async _advance(c) {
+    const accepted = c.writeBack;
+    c.writeBack = null;
+    const ms = c.definition.milestones;
+    const idx = ms.findIndex((x) => x.id === accepted);
+    if (idx === ms.length - 1) {
+      this._complete(c);
+      return;
+    }
+    // A changed campaign file may have dropped the accepted milestone:
+    // then the active one is what the approved file says.
+    if (idx !== -1) c.activeMilestone = ms[idx + 1].id;
+    await this._beginProgress(c);
+    this._record(c, 'milestone_started', 'polpo', {
+      milestone: c.activeMilestone, after: accepted, commit: c.progress.startCommit,
+    });
+    c.briefing = 'next';
+    this._save(c);
     this._sendBriefing(c);
+  }
+
+  _complete(c) {
+    for (const d of this._pending(c)) this._supersede(c, d, 'completed');
+    c.status = 'completed';
+    c.statusReason = 'every milestone accepted';
+    c.loopPrompt = null;
+    const inst = c.instanceId ? this.instanceManager.get(c.instanceId) : null;
+    if (inst && inst.heldBy === this._heldBy(c)) this.sessionController.handOver(inst.id, 'dashboard');
+    this._record(c, 'completed', 'polpo', { milestones: c.definition.milestones.length });
+    this._save(c);
+  }
+
+  _raiseBudget(c, reason, run) {
+    const p = c.progress;
+    const b = this._budgets(c);
+    const { m } = this._activeMilestoneOf(c);
+    const why = {
+      turns: 'used its ' + b.turns_per_milestone + ' turns for this milestone',
+      hours: 'used its ' + b.hours_per_milestone + ' hours of work for this milestone',
+      same_failure: 'failed its gate the same way ' + (p.failure ? p.failure.count : 0) + ' times in a row',
+      no_change: 'ended ' + p.noChange + ' turns in a row without changing any file',
+      refusal: 'ended its turn in a refusal',
+    }[reason];
+    const lines = ['Campaign ' + c.id + ', milestone ' + m.id + ': the agent ' + why + '. The loop is paused.'];
+    if (run) {
+      lines.push('Last gate run: `' + run.gate + '`, ' + this._exitText(run) + '. Its last lines:');
+      lines.push(String(run.tail || '').split('\n').slice(-15).join('\n'));
+    }
+    lines.push('Continue (the budget is granted again), redirect the agent with what to do, or pause the campaign.');
+    this._record(c, 'budget_pause', 'polpo', {
+      reason,
+      milestone: m.id,
+      turns: p.turns - p.turnsBase,
+      workMs: p.workMs - p.workBase,
+      sameFailures: p.failure ? p.failure.count : 0,
+      runId: run ? run.runId : null,
+    });
+    return this._raise(c, 'budget', {
+      milestone: m.id,
+      text: lines.join('\n'),
+      options: BUDGET_OPTIONS.slice(),
+      needsText: { redirect: 'what the agent should do' },
+      details: { reason, runId: run ? run.runId : null },
+    });
+  }
+
+  async _answerBudget(c, d, how) {
+    const relay = { decidedBy: how.decidedBy, userMessage: how.userMessage };
+    const record = () => this._record(c, 'answer', how.channel, Object.assign({
+      decisionId: d.decisionId, kind: 'budget', reason: d.details.reason, answer: how.answer, text: how.text || null,
+    }, relay));
+    if (how.answer === 'pause') {
+      this._close(c, d, how);
+      record();
+      const out = this.pause(c.id, Object.assign({ channel: how.channel, text: how.text }, relay));
+      return out.ok ? { ok: true, decision: decisions.publicDecision(d), campaign: out.campaign } : out;
+    }
+    if (c.status !== 'active') {
+      return fail('not_active', 'The campaign is ' + c.status + '; resume it first.', { status: c.status });
+    }
+    this._close(c, d, how);
+    record();
+    const p = c.progress;
+    const { m } = this._activeMilestoneOf(c);
+    const reason = d.details.reason;
+    let text;
+    if (how.answer === 'continue') {
+      if (reason === 'turns') p.turnsBase = p.turns;
+      if (reason === 'hours') p.workBase = p.workMs;
+      if (reason === 'same_failure' && p.failure) p.failure = Object.assign({}, p.failure, { count: 0 });
+      if (reason === 'no_change') p.noChange = 0;
+      const run = d.details.runId ? (c.gateRuns || []).find((r) => r.runId === d.details.runId) : null;
+      text = run && !run.passed ? this._feedback(c, run) : 'Continue with milestone ' + m.id + ': ' + m.goal;
+    } else {
+      p.turnsBase = p.turns;
+      p.workBase = p.workMs;
+      p.noChange = 0;
+      p.failure = null;
+      text = 'The user redirects milestone ' + m.id + ':\n' + how.text;
+    }
+    this._sendLoopPrompt(c, text);
+    return { ok: true, decision: decisions.publicDecision(d), campaign: this.describe(c) };
+  }
+
+  /** The loop's state, as the dashboard and the gateway show it. */
+  _describeLoop(c) {
+    const p = c.progress;
+    if (!p || ended(c)) return null;
+    const b = this._budgets(c);
+    return {
+      milestone: p.milestone,
+      startedAt: p.startedAt,
+      turns: p.turns - p.turnsBase,
+      turnsBudget: b.turns_per_milestone,
+      workMinutes: Math.round((p.workMs - p.workBase) / 60000),
+      hoursBudget: b.hours_per_milestone,
+      sameFailures: p.failure ? p.failure.count : 0,
+      sameFailureLimit: b.same_failure_limit,
+      turnsWithoutChange: p.noChange,
+      writingBack: c.writeBack || null,
+    };
   }
 
   destroy() {

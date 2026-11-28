@@ -13,6 +13,7 @@
 'use strict';
 
 const fs = require('fs');
+const path = require('path');
 const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 
@@ -42,9 +43,59 @@ async function gitState(cwd) {
   let treeHash = null;
   if (dirty) {
     const diff = await git(cwd, ['diff', 'HEAD', '--binary'], 64 * 1024 * 1024);
-    treeHash = crypto.createHash('sha256').update(status).update(diff || 'diff-unavailable').digest('hex');
+    const h = crypto.createHash('sha256').update(status).update(diff || 'diff-unavailable');
+    // `git diff` leaves out untracked files, so an edit to a new file
+    // would not change the hash: add their contents too.
+    h.update(await untrackedContentHash(cwd));
+    treeHash = h.digest('hex');
   }
   return { commit: head ? head.toString('utf8').trim() : null, dirty, treeHash };
+}
+
+// Untracked files are hashed by content up to this size, and larger ones
+// by size and modification time, so a big build output nobody ignored is
+// not read on every turn. Past this many files, by name only.
+const MAX_UNTRACKED_CONTENT_BYTES = 1024 * 1024;
+const MAX_UNTRACKED_HASHED = 2000;
+const HASH_OBJECT_BATCH = 200;
+
+/** A hash of the untracked (not ignored) files, by content where they are small. */
+async function untrackedContentHash(cwd) {
+  const listed = await git(cwd, ['ls-files', '--others', '--exclude-standard', '-z'], 16 * 1024 * 1024);
+  if (!listed || !listed.length) return '';
+  const files = listed.toString('utf8').split('\0').filter(Boolean).sort();
+  const h = crypto.createHash('sha256');
+  const small = [];
+  for (const rel of files.slice(0, MAX_UNTRACKED_HASHED)) {
+    let st = null;
+    try {
+      st = fs.lstatSync(path.join(cwd, rel));
+    } catch { /* gone since git listed it */ }
+    if (st && st.isFile() && st.size <= MAX_UNTRACKED_CONTENT_BYTES) small.push(rel);
+    else h.update('stat:' + rel + ':' + (st ? st.size + ':' + st.mtimeMs : 'missing') + '\0');
+  }
+  for (let i = 0; i < small.length; i += HASH_OBJECT_BATCH) {
+    const batch = small.slice(i, i + HASH_OBJECT_BATCH);
+    const out = await git(cwd, ['hash-object', '--no-filters', '--', ...batch], 4 * 1024 * 1024);
+    h.update(batch.join('\0')).update(out || 'unreadable');
+  }
+  if (files.length > MAX_UNTRACKED_HASHED) h.update('names-only:' + files.slice(MAX_UNTRACKED_HASHED).join('\0'));
+  return h.digest('hex');
+}
+
+const MAX_COMMITS_LISTED = 50;
+
+/**
+ * The commits from `from` (exclusive) to HEAD, newest first, as
+ * "<short hash> <subject>" lines. Without `from`, the latest few.
+ * @returns {Promise<string[]>}
+ */
+async function commitsSince(cwd, from, max) {
+  const n = String(Math.min(max || MAX_COMMITS_LISTED, MAX_COMMITS_LISTED));
+  const range = from && /^[0-9a-f]{7,64}$/.test(from) ? [from + '..HEAD'] : ['-n', '10', 'HEAD'];
+  const out = await git(cwd, ['log', '--no-decorate', '--format=%h %s', '-n', n, ...range], 1024 * 1024);
+  if (!out) return [];
+  return out.toString('utf8').split('\n').filter(Boolean);
 }
 
 /** The last `n` lines of a buffer's text. */
@@ -144,4 +195,4 @@ function runGate(opts) {
   };
 }
 
-module.exports = { runGate, gitState, tailLines, TAIL_LINES };
+module.exports = { runGate, gitState, commitsSince, tailLines, TAIL_LINES };

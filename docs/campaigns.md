@@ -3,7 +3,9 @@
 **Status:** phase 1 is built (section 8): the campaign file and its pin,
 binding to a session, gates on demand, the ledger and its export, pending
 decisions on the dashboard, the phone and the gateway, and approvals that
-wait for you. Phases 2 to 4 are design.
+wait for you. Phase 2 is in progress (section 9): the loop, verdicts and
+budgets are built; the rest is being built as the first campaign.
+Phases 3 and 4 are design.
 
 A campaign is a long-running piece of work, days or weeks, done by one
 coding-agent session against milestones and executable gates that you
@@ -550,7 +552,8 @@ desk handback both rely on Claude's transcript and permission prompt.
 
 - **Prompts** come from you: the dashboard's prompt box, or
   `POST /v1/campaigns/:id/prompt` through a PA. A prompt is refused while
-  the agent is working. The inner loop that prompts on its own is phase 2.
+  the agent is working, and while polpo runs the gate. Between them the
+  loop prompts on its own (section 9).
 - **Gates** run on demand: the Run gate button, `/gate [milestone]`, or
   `POST /v1/campaigns/:id/gate`. A gate is refused while the agent is
   working (it would test a tree being edited) and while another gate runs.
@@ -607,6 +610,116 @@ they are the same page.
 `polpo campaign list`, `polpo campaign verify <id>` (checks the hash
 chain) and `polpo campaign export <id> [--out DIR]` read
 `~/.config/polpo/campaigns/` directly; no server is needed.
+
+## 9. Phase 2
+
+Phase 2 turns a campaign from a recorded session you prompt every turn
+into one that keeps working between your decisions. It also takes four
+additions from [departments.md](departments.md#7-phases): milestones
+without a gate, an event format shared with departments, a principal on
+every decision, and a session of its own.
+
+### How it is built
+
+The loop, verdicts and budgets are built (the three sections below):
+without them a campaign cannot advance by itself. The rest is built as
+the first
+campaign, on polpo itself, in a worktree of its own (not the checkout a
+live polpo runs from), with `npm test` as every gate and the owner
+steering from the dashboard or a PA.
+
+### The loop
+
+polpo watches the session's status. A turn has ended when the session
+goes idle after it was busy, with no background work left. Then, unless
+the campaign is paused, waits on a decision or is still being briefed:
+
+1. **The tree changed** (a new commit, or different uncommitted
+   changes): polpo runs the active milestone's gate.
+   - **It fails:** the agent is sent the gate, its exit code and the
+     last 200 lines of output, with the milestone, and continues.
+   - **It passes:** a `verdict` decision is raised and polpo sends
+     nothing until it is answered.
+2. **The tree did not change:** the first such turn in a row gets one
+   reminder of the milestone, with the instruction to ask through its
+   question tool if it is blocked. The second pauses the loop on a
+   `budget` decision.
+3. **You denied an action during the turn:** the loop does not push the
+   agent at it again. A changed tree is still gated; an unchanged one
+   waits for you.
+4. **The turn ended in a refusal:** the loop pauses on a `budget`
+   decision and tells you.
+
+A prompt is refused while polpo runs a gate, as the gate is refused
+while the agent works. "The tree changed" counts untracked files by
+their content, not only their names.
+
+### Verdicts
+
+A verdict shows the milestone, its `accept` text, the gate run, the
+commits since the milestone started and the pinned paths changed since
+then.
+
+| Answer | What happens |
+|---|---|
+| `accept` | Recorded. The agent is told to write the milestone's decisions and requirements back into the documents, plan and regression suite. When that turn ends the next milestone starts with its briefing; after the last one the campaign is `completed` and the session goes to the dashboard. |
+| `reject`, with what is wrong | Recorded as rejected false success. The reason goes to the agent with the instruction to add a regression gate that fails on it. |
+| `redirect`, with text | The text goes to the agent. The milestone stays active. |
+| `stop` | The campaign ends. |
+
+A verdict is tied to the tree it judged. If the tree changed before the
+answer (desk work, for example), the answer is refused with
+`409 decision_superseded` and the gate runs again on what is there now.
+Verdicts are always yours: `POLPO_CAMPAIGN_AGENT_MAY` cannot list them.
+Accepting the last milestone ends the campaign: accepting is a human
+decision, so stopping still is.
+
+### Budgets
+
+Per milestone, counted from the moment it starts:
+
+- `turns_per_milestone`: turns that ended, whoever prompted them.
+- `hours_per_milestone`: time the agent spent working and gates spent
+  running. Time waiting on an approval or a decision is not counted.
+- `same_failure_limit`: the same gate failing with the same signature
+  (exit code plus the last lines of output, with numbers and hex ids
+  blanked) this many times in a row.
+
+A campaign file without budgets gets 60 turns and 4 identical failures
+(`POLPO_CAMPAIGN_TURNS_PER_MILESTONE`, `POLPO_CAMPAIGN_SAME_FAILURE_LIMIT`),
+and no hour limit, so an unattended loop always stops on its own. A
+spent budget raises a `budget` decision and never ends the campaign:
+
+| Answer | What happens |
+|---|---|
+| `continue` | The spent budget is granted again and the loop goes on. |
+| `redirect`, with text | The text goes to the agent and the counters restart. |
+| `pause` | The campaign pauses. |
+
+### Built as the first campaign (not yet built)
+
+- **Milestones without a gate.** `gate` becomes optional and such a
+  milestone needs `accept`. The agent gets an MCP tool,
+  `polpo_milestone_ready(summary)`, that raises the verdict; on a
+  milestone with a gate it only answers that polpo runs the gate. You can
+  also ask for the verdict yourself.
+- **The diff route**: `GET /v1/campaigns/:id/decisions/:decisionId/diff`,
+  the pinned paths' diff from the commit the milestone started at.
+- **`question` and `resume` decisions** raised by polpo: resume after a
+  restart or once the session is idle again after desk work, and
+  `resume_after_idle_minutes` to resume on its own. Questions keep going
+  through the agent's own question tool, which polpo already relays.
+  The stuck check of the mind's watcher, for a turn that never ends.
+- **Events and the webhook**, in the event format of
+  [departments.md](departments.md#35-events): a sequence number, `since`
+  to catch up, a stream route and a signed webhook.
+- **A principal** on every closed decision and ledger entry, next to
+  `decidedBy`; on one machine it is always the owner.
+- **Verdict and budget cards** on the dashboard and the phone, checked in
+  a real browser, and one end-to-end run with the real CLI.
+
+Not in phase 2: the advisor and turn classification by the mind's
+reasoner. The loop uses no model calls of its own.
 
 ## References
 

@@ -225,6 +225,38 @@ describe('Gateway /v1/campaigns', () => {
     assert.equal((await call(h, 'POST', '/v1/campaigns/demo/gate', { milestone: 7 })).status, 400);
   });
 
+  it('carries a milestone verdict with the user\'s words; the agent cannot decide it', async () => {
+    await boot(true);
+    mgr.create({ cwd: repo, channel: 'gateway:telegram-pa' });
+    let d = (await call(h, 'GET', '/v1/decisions')).body.decisions[0];
+    await call(h, 'POST', '/v1/campaigns/demo/decisions/' + d.decisionId, {
+      answer: 'approve', hash: d.details.hash, relay: { decidedBy: 'user', userMessage: 'go' },
+    });
+    assert.equal((await call(h, 'POST', '/v1/campaigns/demo/gate', {})).status, 202);
+    let verdict = null;
+    for (let i = 0; i < 100 && !verdict; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      verdict = (await call(h, 'GET', '/v1/decisions')).body.decisions.find((x) => x.kind === 'verdict');
+    }
+    assert.ok(verdict, 'a passing gate asks for the verdict');
+    assert.deepEqual(verdict.options, ['accept', 'reject', 'redirect', 'stop']);
+    const byAgent = await call(h, 'POST', '/v1/campaigns/demo/decisions/' + verdict.decisionId, {
+      answer: 'accept', relay: { decidedBy: 'agent' },
+    });
+    assert.equal(byAgent.status, 403);
+    const ok = await call(h, 'POST', '/v1/campaigns/demo/decisions/' + verdict.decisionId, {
+      answer: 'accept', relay: { decidedBy: 'user', userMessage: 'yes, it is done' },
+    });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    const ledger = (await call(h, 'GET', '/v1/campaigns/demo/ledger')).body.entries;
+    const entry = ledger.find((e) => e.kind === 'verdict');
+    assert.equal(entry.verdict, 'accept');
+    assert.equal(entry.channel, 'gateway:telegram-pa');
+    assert.equal(entry.userMessage, 'yes, it is done');
+    d = (await call(h, 'GET', '/v1/campaigns/demo')).body;
+    assert.equal(d.loop.writingBack, 'm1');
+  });
+
   it('refuses a campaign file outside cwd', async () => {
     await boot(true);
     const r = await call(h, 'POST', '/v1/campaigns', { cwd: repo, file: '../../etc/passwd' });
