@@ -213,11 +213,11 @@ nowhere else: a CloudEvents 1.0 event in the JSON format.
   "id": "evt-8f2c41d07a9e",
   "sequence": "00000000000000000412",
   "type": "polpo.department.reply",
-  "source": "urn:polpo:p7f3k2q.localhost",
+  "source": "urn:polpo:example.com:p7f3k2q",
   "subject": "departments/marketing",
   "time": "2026-11-30T10:15:00Z",
-  "by": "avatar:marketing@p7f3k2q.localhost",
-  "for": "person:owner@p7f3k2q.localhost",
+  "by": "avatar:marketing@example.com",
+  "for": "role:marketing@example.com",
   "datacontenttype": "application/json",
   "data": { "promptId": "...", "text": "..." }
 }
@@ -229,6 +229,9 @@ nowhere else: a CloudEvents 1.0 event in the JSON format.
   are single values, so they are two attributes, not one object.
 - `type` is `polpo.<area>.<event>`. Another producer uses the same
   envelope with its own `source` and types.
+- `source` names this polpo, not only the company: several polpos share
+  a company's instance, and `id` and `sequence` are unique per source.
+- The envelope is built in one module.
 - The webhook posts the event as `application/cloudevents+json`, signed
   with HMAC-SHA256 over a timestamp and the body, in a header of polpo's
   own. The CloudEvents webhook spec defines only bearer tokens, which
@@ -253,8 +256,9 @@ draft. Each department gets an outbox folder with the rules of the
 session outbox ([outbox.md](outbox.md)): regular files only, names in
 `[A-Za-z0-9._-]`, size and count limits, a sealed copy taken when the
 session goes idle. The outbox is in polpo's state directory, outside
-the department folder, so it is never committed or pushed with the
-department's files.
+the department folder, so a push never carries it. Publishing the sealed
+copy to a document store (6.8) is polpo's step, with polpo's file id as
+the idempotency key, so a retry never publishes it twice.
 
 ```
 GET /v1/departments/:name/files
@@ -468,8 +472,9 @@ Three choices are cheap now and expensive later:
    `kind:name@instance`: `person`, `avatar` (an agent acting for one
    person), `role` (a seat people hold) or `service` (polpo itself).
    `decidedBy` stays next to them, since it says whose judgment a
-   relayed answer was, which `by` cannot. On one machine the instance is
-   the polpo's own (section 6.8).
+   relayed answer was, which `by` cannot. A department session is
+   `avatar:<department>` acting for `role:<department>`, a seat its
+   owner holds. The instance is the company's (section 6.8).
 2. **Policies are data with an origin.** The policy format is layered
    (company, local) and has room for a signature, even while only the
    local layer exists.
@@ -483,31 +488,41 @@ serves them as a wiki and over git, checks every push against its own
 rights, and keeps attachments. Nothing here depends on one; the
 single-machine work keeps it possible:
 
-- **One working copy per department.** A department's folder is a git
-  working copy of its own repository, located by the profile's `cwd`
-  and nothing else. A clone of the whole company would give each
-  department the others' folders, which the guard denies (4.1) and the
-  data rule forbids (6.6). The handbook comes in as a read-only copy
-  inside the folder, kept current by polpo, so reading it stays within
-  `cwd`.
-- **polpo syncs, the agent does not.** polpo pulls when the session is
-  idle and pushes after the journal is brought up to date, with a
-  credential the agent cannot read. Nothing assumes the remote is
-  local: a push can be refused, and a pull that changes a campaign's
+- **One working copy per department, and the handbook.** A
+  department's folder is a git working copy of its own repository, at
+  the profile's `cwd`. The handbook is a repository of its own, one
+  working copy per machine at a path in polpo's configuration, which
+  every department may read and none may write: the guard's `within`
+  gains `handbook` beside `cwd`. A clone of the whole company would give
+  each department the others' folders, which the guard denies (4.1) and
+  the data rule forbids (6.6).
+- **polpo does the git work, never the agent.** Departments have no
+  shell (4.4), and a push is an external effect. polpo pulls,
+  fast-forward only, before it starts or resumes a department's session
+  and before it delivers a prompt to an idle one; it commits and pushes
+  after the journal is brought up to date, as the department's avatar,
+  with a token the agent cannot read. A refused push, or a pull that
+  cannot fast-forward, becomes a decision for the owner, never a merge
+  polpo or the agent makes on its own. A pull that changes a campaign's
   pinned files pauses it like any other change.
-- **Principals and events** use the formats of 6.7 and 3.5, so the store
-  can share them.
-- **Outbox files stay outside the folder** (3.6). Publishing one as an
-  attachment is a later, explicit step polpo takes.
+- **Principals and events** use the formats of 6.7 and 3.5, so a
+  document store can share them.
+- **Outbox files stay outside the folder** (3.6).
 
-**The instance on one machine.** Until a polpo belongs to a company, it
-vouches for its own principals. At first start it creates an id and a
-signing key, and its instance is `<id>.localhost`, a name that never
-resolves off the machine. The owner is `person:owner@<id>.localhost` and
-polpo itself is `service:polpo@<id>.localhost`. When the polpo joins a
-company, the owner links the local name to the company one with a
-statement signed by that key; older entries keep the local name and
-still verify.
+**The instance.** Principals carry the company's domain, set once in
+polpo's configuration and never changed, since they end up in
+hash-chained ledgers. An owner without a domain yet gets
+`<id>.localhost`, an id polpo creates at first start and a name that
+never resolves off the machine; moving to a real domain later is one
+signed ledger entry linking the two, and older entries keep the old
+name. The owner's own principal (`person:<name>@<domain>`) is in the
+configuration too, and polpo itself is `service:polpo.<id>@<domain>`,
+with the same id as its event `source` and its `<id>.localhost` name, so
+a principal, a source and a signing key all name one polpo. A gateway
+caller is the avatar its key is registered to; until each caller has its own
+key, the name it gives is a claim. Either way polpo creates a signing
+key at first start, and whoever receives a polpo's records checks them
+against that key and the principals it may speak for.
 
 ## 7. Phases
 
