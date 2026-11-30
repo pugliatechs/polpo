@@ -24,6 +24,7 @@ const path = require('path');
 const UPLOAD_DIR = path.join(os.tmpdir(), 'polpo-uploads');
 const readline = require('readline');
 const { logPrefix } = require('./log-prefix');
+const { agentEnv } = require('../util/agent-env');
 
 const DEFAULT_SERVER = 'ws://127.0.0.1:7890';
 
@@ -180,6 +181,7 @@ class PiAgent {
     this.pi = spawn(this.piBinary, args, {
       cwd: this.cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
+      env: agentEnv(),
     });
 
     // Parse stdout as newline-delimited JSON

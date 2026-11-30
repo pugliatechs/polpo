@@ -25,6 +25,7 @@ const path = require('path');
 const readline = require('readline');
 const { logPrefix } = require('./log-prefix');
 const { parseTabContext } = require('./tab-context');
+const { agentEnv } = require('../util/agent-env');
 
 const DEFAULT_SERVER = 'ws://127.0.0.1:7890';
 const CHROME_TOOL_PREFIX = 'mcp__claude-in-chrome__';
@@ -367,7 +368,7 @@ class WrappedAgent {
     // Ensure claude uses the same node version as the server process
     // to avoid compatibility issues with newer system node versions.
     const nodeDir = path.dirname(process.execPath);
-    const env = { ...process.env };
+    const env = agentEnv();
     if (!env.PATH || !env.PATH.startsWith(nodeDir)) {
       env.PATH = nodeDir + ':' + (env.PATH || '');
     }

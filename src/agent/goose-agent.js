@@ -20,6 +20,7 @@ const os = require('os');
 const path = require('path');
 const { logPrefix } = require('./log-prefix');
 const readline = require('readline');
+const { agentEnv } = require('../util/agent-env');
 
 const DEFAULT_SERVER = 'ws://127.0.0.1:7890';
 
@@ -150,7 +151,7 @@ class GooseAgent {
 
     this._log(`Spawning: ${this.gooseBinary} ${args.join(' ')}`);
 
-    const env = { ...process.env };
+    const env = agentEnv();
     // Set provider/model via env vars if configured
     if (this.model) {
       // Model format: "provider/model" or just "model"

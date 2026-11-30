@@ -16,6 +16,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
+const { agentEnv } = require('../util/agent-env');
 
 const TAIL_LINES = 200;
 const TAIL_BYTES = 256 * 1024;
@@ -161,7 +162,7 @@ function runGate(opts) {
     try {
       child = spawn(opts.argv[0], opts.argv.slice(1), {
         cwd: opts.cwd,
-        env: opts.env || process.env,
+        env: agentEnv(opts.env),
         shell: false,
         detached: true,
         stdio: ['ignore', 'pipe', 'pipe'],

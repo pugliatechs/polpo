@@ -20,6 +20,7 @@ const os = require('os');
 const path = require('path');
 const readline = require('readline');
 const { logPrefix } = require('./log-prefix');
+const { agentEnv } = require('../util/agent-env');
 
 const DEFAULT_SERVER = 'ws://127.0.0.1:7890';
 const UPLOAD_DIR = path.join(os.tmpdir(), 'polpo-uploads');
@@ -205,7 +206,7 @@ class GeminiAgent {
     this.gemini = spawn(this.geminiBinary, args, {
       cwd: this.cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env },
+      env: agentEnv(),
     });
 
     // Parse stdout as JSONL (stream-json format)
