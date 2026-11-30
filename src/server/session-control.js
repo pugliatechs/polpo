@@ -195,6 +195,12 @@ function serializeMessage(m) {
   if (content.truncated) out.truncated = true;
   if (clean.redacted) out.redacted = true;
   if (m.source) out.source = m.source;
+  // A message from another agent: whose it was (session-messages.js).
+  if (m.source === 'message') {
+    if (typeof m.from === 'string') out.from = m.from;
+    if (typeof m.for === 'string') out.for = m.for;
+    if (typeof m.messageId === 'string') out.messageId = m.messageId;
+  }
   if (m.toolUseId) out.toolUseId = m.toolUseId;
   if (m.isError) out.isError = true;
   if (Array.isArray(m.attachments) && m.attachments.length) {
@@ -681,6 +687,9 @@ class SessionController {
    * @param {boolean} [opts.requireDelivery] - fail when no agent socket took
    *   it. The dashboard WebSocket path leaves this off, because the mind's
    *   chat has no agent socket and is driven by the message being logged.
+   * @param {Array<object>} [opts.log] - what the conversation records in
+   *   place of `text`: the messages of other agents, each on its own, while
+   *   the agent gets them framed as one prompt.
    * @returns {{ok: true, queued: boolean} | {ok: false, error: string, message: string}}
    */
   sendPrompt(instanceId, text, opts) {
@@ -708,13 +717,17 @@ class SessionController {
     if (!sent && o.requireDelivery) {
       return fail('agent_not_connected', 'The agent for this session is not connected.');
     }
-    this.instanceManager.addMessage(instanceId, {
-      role: 'user',
-      content: text,
-      source: o.source || 'mobile',
-      attachments: o.attachments || [],
-      clientMsgId: typeof o.clientMsgId === 'string' ? o.clientMsgId : undefined,
-    });
+    if (Array.isArray(o.log)) {
+      for (const entry of o.log) this.instanceManager.addMessage(instanceId, entry);
+    } else {
+      this.instanceManager.addMessage(instanceId, {
+        role: 'user',
+        content: text,
+        source: o.source || 'mobile',
+        attachments: o.attachments || [],
+        clientMsgId: typeof o.clientMsgId === 'string' ? o.clientMsgId : undefined,
+      });
+    }
     return { ok: true, queued: inst.status === 'busy' };
   }
 

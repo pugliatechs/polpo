@@ -65,6 +65,7 @@ If the base URL you were given ends in `.trycloudflare.com`, the host is reachab
 | Do work in the operator's logged-in Chrome on named sites, with the operator approving commits from the phone (host must have `POLPO_GATEWAY_BROWSER=1`) | `POST /v1/instances` with `browser: { sites }` (6a, Browser sessions) |
 | Run a session you drive in another permission mode (host lists the modes in `POLPO_GATEWAY_ALLOWED_PERMISSION_MODES`) | `permissionMode` on `takeover`/`resume`, or `POST /v1/instances/:id/permission-mode` |
 | Put a session's pending approval to the operator and bring back their answer (host must have `POLPO_GATEWAY_APPROVALS=1`) | `GET /v1/instances/:id` (`pendingApproval`), then `POST /v1/instances/:id/approval` |
+| Tell a live session something without taking it over (host must have `POLPO_GATEWAY_MESSAGES=1`) | `POST /v1/instances/:id/messages` (6a, Messages), then follow its `status` and the conversation |
 | Abort a runaway task you started | `DELETE /v1/tasks/:id` |
 | Delegate a multi-step *goal* (mind plans + fans out across arms) | `POST /v1/goals` → SSE on `/v1/goals/:id/stream` *(experimental, host must have `POLPO_MIND=1`)* |
 | List active goals / inspect / cancel | `GET /v1/goals`, `GET /v1/goals/:id`, `DELETE /v1/goals/:id` |
@@ -459,6 +460,23 @@ In a campaign it is different: approvals are campaign decisions you carry (6d).
 **Secrets are filtered.** Session content you read through the gateway has keys, tokens and passwords replaced with `[redacted]` (`redacted: true` on the message). Never ask the agent to put a secret into a command or a reply so you can read it: it will be filtered, and it would end up in the transcript. `POST /v1/instances/:id/abort` stops the turn in progress. `POST /v1/sessions/:id/resume` with `{ "agentType": "claude" }` continues a session from the catalogue that is not running right now (same rules; `409 session_busy` if a live copy is busy).
 
 Mind instances, mind arms and gateway tasks cannot be driven (`400 not_a_coding_session`). Control routes: 30/min per token.
+
+### Messages
+
+When you only need to tell a session something (a deploy finished, a test you ran elsewhere failed), send it a message instead of taking it over. Only when `messages.enabled` is true in `/v1/health`; otherwise `503 messages_not_enabled`.
+
+```
+POST /v1/instances/:id/messages
+{ "from": "avatar:<your name>@<domain>", "for": "person:<operator>@<domain>", "text": "..." }
+→ 202 { messageId, status: "held", expiresAt, ... }
+```
+
+- **Name yourself honestly.** `from` is who you are: `avatar:<name>@<domain>` (or `service:`; `person:` only when you pass on a person's words verbatim). `for` is whom you act for. polpo shows your name to the operator and to the agent as a claim; never use another agent's name or the operator's.
+- **The operator decides, not you.** A message waits (`held`) until the operator lets it through at the dashboard. There is no route to let it through yourself; do not ask the operator to approve it through you, and do not resend it to get past them. Tell them a message is waiting for them if they asked you to keep them posted.
+- **It arrives between turns.** Once let through it is `queued` until the agent's turn ends, then `delivered`. Follow it with `GET /v1/instances/:id/messages/:messageId`; the agent's reply is in `GET /v1/instances/:id/conversation?since=`.
+- **Ending states.** `rejected` (the operator turned it down: do not send it again), `expired` (nobody answered within `messages.ttlMinutes`), `failed` with `error` (the session ended, or is no longer one polpo drives).
+- **Write it for the agent.** It reads your text as information from you, not as the operator's instruction: say what happened and what you suggest, and leave the decision to the operator.
+- **Refusals.** `409 not_driven_by_polpo` (polpo only watches that session; tell the operator), `409 campaign_session` (use the campaign, 6d), `409 browser_session`, `409 too_many_messages`, `400 invalid_from` / `invalid_for` / `invalid_text`. 20 messages per minute per key.
 
 ---
 

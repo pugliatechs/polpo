@@ -658,6 +658,7 @@
     switch (msg.type) {
       case 'snapshot':
         loadCampaigns();
+        loadHeldMessages();
         instances.clear();
         msg.instances.forEach(function (inst) {
           inst.conversation = inst.conversation || [];
@@ -818,6 +819,22 @@
         updateNotificationBadge();
         renderList();
         if (activeInstanceId === msg.id) renderDetail();
+        break;
+
+      case 'session_message:held':
+        if (msg.message && msg.message.messageId) {
+          heldMessages.set(msg.message.messageId, msg.message);
+          renderHeldMessages();
+        }
+        break;
+
+      case 'session_message:update':
+        // Accepted, turned down, delivered or expired: no longer yours to answer.
+        if (msg.message && msg.message.status !== 'held' && heldMessages.delete(msg.message.messageId)) {
+          renderHeldMessages();
+        }
+        // A delivered one: fetch its marker, so its prompt reads as the sender's.
+        if (msg.message && msg.message.status === 'delivered') loadHeldMessages();
         break;
 
       case 'campaign:update':
@@ -1685,6 +1702,20 @@
     // Default: text message
     var cls = 'msg msg-' + (m.role || 'system');
     if (m.source === 'mobile') cls += ' from-mobile';
+    // A message another agent sent, delivered after you let it through:
+    // it says whose it is, so it never reads as yours. Live, polpo logs it
+    // with its sender; read back from the transcript, it is the prompt
+    // polpo framed, recognised by relayedSenders().
+    var senderHtml = '';
+    var senders = null;
+    if (m.role === 'user' && m.source === 'message') senders = [{ from: m.from, for: m.for }];
+    else if (m.role === 'user' && !m.source) senders = relayedSenders(m.content, deliveredFrames);
+    if (senders && senders.length) {
+      cls += ' from-agent';
+      senderHtml = '<div class="msg-sender">' + senders.map(function (s) {
+        return 'From ' + escapeHtml(String(s.from || 'another agent')) + (s.for ? ' for ' + escapeHtml(String(s.for)) : '');
+      }).join('<br>') + '</div>';
+    }
     // Optimistic-render flags. The DOM exposes data-client-msg-id so
     // the confirmation handler can find the bubble for in-place state
     // updates without re-rendering the whole conversation.
@@ -1755,6 +1786,7 @@
 
     return (
       '<div class="' + cls + '"' + cmsgAttr + '>' +
+        senderHtml +
         attachHtml +
         rendered +
         outboxHtml +
@@ -1762,6 +1794,36 @@
         timeHtml +
       '</div>'
     );
+  }
+
+  /**
+   * The senders of a prompt polpo framed from other agents' messages
+   * (src/server/session-messages.js), or null when it is not one. Text
+   * can look like a frame (a prompt you or a gateway caller typed), so
+   * each block's marker must be one polpo delivered (`delivered`: marker
+   * -> { from, for } from the server), and the sender shown is polpo's
+   * record of it, not the header's. Only the header that opens each block
+   * is read, and each block is skipped up to its own end marker.
+   */
+  function relayedSenders(content, delivered) {
+    if (!delivered || typeof delivered.get !== 'function') return null;
+    if (typeof content !== 'string' || content.indexOf('polpo relays ') !== 0) return null;
+    var head = /<<polpo-message ([0-9a-f]{16}) from="([a-z]+:[a-z0-9._-]+@[a-z0-9.-]+)"(?: for="([a-z]+:[a-z0-9._-]+@[a-z0-9.-]+)")? via="[^"\n]*"[^\n]*>>\n/g;
+    var out = [];
+    var pos = 0;
+    var m;
+    head.lastIndex = 0;
+    while ((m = head.exec(content)) !== null) {
+      if (m.index < pos) continue;
+      var end = content.indexOf('\n<<end polpo-message ' + m[1] + '>>', head.lastIndex);
+      if (end < 0) break;
+      var known = delivered.get(m[1]);
+      if (!known) return null;
+      out.push({ from: known.from, for: known.for || null });
+      pos = end;
+      head.lastIndex = end;
+    }
+    return out.length ? out : null;
   }
 
   function humanFileSize(bytes) {
@@ -3327,6 +3389,71 @@
    * escaped, because they are not special in text content. That makes
    * this unsafe for attribute values: use escapeAttr there.
    */
+  // ---- Messages from other agents (docs/gateway.md, "Messages") ----
+  //
+  // An agent outside polpo (a PA on Telegram) sent a message to one of
+  // your sessions. Its agent sees it only if you let it through here.
+
+  var heldMessages = new Map();
+  // Marker -> { from, for } of each block polpo delivered (relayedSenders).
+  var deliveredFrames = new Map();
+  var $messageSection = document.getElementById('message-section');
+  var $messageList = document.getElementById('message-list');
+
+  function loadHeldMessages() {
+    authFetch('/api/messages').then(function (r) { return r.json(); }).then(function (data) {
+      heldMessages.clear();
+      (data.messages || []).forEach(function (m) { heldMessages.set(m.messageId, m); });
+      deliveredFrames.clear();
+      (data.delivered || []).forEach(function (f) { deliveredFrames.set(f.marker, { from: f.from, for: f.for }); });
+      renderHeldMessages();
+      if (activeInstanceId) renderDetail();
+    }).catch(function () {});
+  }
+
+  function heldMessageHtml(m) {
+    var inst = instances.get(m.instanceId);
+    var session = inst ? (inst.title || inst.name || inst._firstPrompt || m.instanceId) : m.instanceId;
+    var button = function (answer, label, cls) {
+      return '<button class="btn ' + cls + '" data-message-id="' + escapeAttr(m.messageId) +
+        '" data-answer="' + answer + '">' + label + '</button>';
+    };
+    return '<div class="campaign-card"><div class="campaign-head"><strong>' + escapeHtml(m.from) + '</strong>' +
+      (m.for ? '<span class="campaign-status">for ' + escapeHtml(m.for) + '</span>' : '') + '</div>' +
+      '<div class="campaign-line">To <strong>' + escapeHtml(String(session).slice(0, 80)) + '</strong>, via gateway:' +
+      escapeHtml(m.client) + '. The sender\'s name is a claim polpo has not verified.</div>' +
+      '<div class="campaign-decision"><pre>' + escapeHtml(m.text) + '</pre><div class="campaign-actions">' +
+      button('accept', 'Let it through', 'btn-approve') + button('reject', 'Turn it down', 'btn-reject') +
+      '</div></div></div>';
+  }
+
+  function renderHeldMessages() {
+    if (!heldMessages.size) {
+      $messageSection.classList.add('hidden');
+      $messageList.innerHTML = '';
+      return;
+    }
+    $messageSection.classList.remove('hidden');
+    $messageList.innerHTML = Array.from(heldMessages.values()).map(heldMessageHtml).join('');
+  }
+
+  $messageList.addEventListener('click', function (e) {
+    var el = e.target.closest('[data-message-id]');
+    if (!el) return;
+    var id = el.getAttribute('data-message-id');
+    authFetch('/api/messages/' + encodeURIComponent(id), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ answer: el.getAttribute('data-answer') }),
+    }).then(function (r) {
+      return r.json().then(function (data) {
+        if (!r.ok) throw new Error(data.message || data.error || ('HTTP ' + r.status));
+        heldMessages.delete(id);
+        renderHeldMessages();
+      });
+    }).catch(function (err) { alert('Message: ' + err.message); loadHeldMessages(); });
+  });
+
   // ---- Campaigns (docs/campaigns.md) ----
   //
   // A campaign holds one session and waits on your decisions: approving

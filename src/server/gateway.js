@@ -46,6 +46,7 @@ const { capTail, goalFinalOutput } = require('../mind/goal-output');
 const { campaignErrorStatus } = require('../campaign');
 const { checkRelay, DECISION_ID_RE, MAX_ANSWER_TEXT } = require('../campaign/decisions');
 const { ID_RE: CAMPAIGN_ID_RE } = require('../campaign/definition');
+const { MESSAGE_ID_RE } = require('./session-messages');
 
 const log = makeLogger('gateway');
 
@@ -63,6 +64,8 @@ const log = makeLogger('gateway');
  * @param {object} [opts.approvals] - shared PendingApprovals
  * @param {boolean} [opts.approvalControl] - let a caller answer, with the user's words,
  *   the approvals of the sessions it drives
+ * @param {object} [opts.messages] - SessionMessages (enables /v1/instances/:id/messages,
+ *   POLPO_GATEWAY_MESSAGES=1)
  * @param {object} [opts.mind] - Alien Mind handle (enables /v1/goals).
  *   Shape: { coordinator } — coordinator must implement submitGoal,
  *   getActiveGoals, cancelGoal, and emit 'goal:event' for SSE relay.
@@ -93,6 +96,8 @@ function createGatewayRouter(opts) {
   // control and approvals): the guard that decides on every browser tool
   // call. Null when the host does not run them.
   const browserGuard = (opts.browserGuard && sessionControlCtl && approvalControl) ? opts.browserGuard : null;
+  // Messages from other agents into live sessions (POLPO_GATEWAY_MESSAGES=1).
+  const messages = opts.messages || null;
 
   /**
    * Who is calling, by the same ladder as /v1/tasks: explicit client
@@ -168,6 +173,12 @@ function createGatewayRouter(opts) {
           enabled: !!browserGuard,
           grantMaxMinutes: browserGuard ? browserGuard.grantMaxMinutes : null,
         },
+      },
+      // Messages to live sessions. Which senders skip the hold is not
+      // said: it would tell a caller which name to claim.
+      messages: {
+        enabled: !!messages,
+        ttlMinutes: messages ? Math.round(messages.ttlMs / 60_000) : null,
       },
     });
   });
@@ -785,6 +796,75 @@ function createGatewayRouter(opts) {
     if (!out.ok) return sendControlFailure(res, out);
     log.info('Permission mode of ' + inst.id + ' set to ' + mode + ' by gateway:' + label);
     res.json({ ok: true, permissionMode: out.permissionMode });
+  });
+
+  // ---- Messages from other agents (opt-in) ----
+  //
+  // A caller tells a session something without taking it over: polpo
+  // holds the message until you let it through at the dashboard, then
+  // delivers it between turns, framed as the sender's and not yours. A
+  // caller can never let its own message through. Off unless the host
+  // sets POLPO_GATEWAY_MESSAGES=1.
+
+  const messageLimiter = createPerTokenRateLimit({ windowMs: 60_000, max: 20 });
+
+  function messageStatus(code) {
+    switch (code) {
+      case 'instance_not_found':
+      case 'message_not_found': return 404;
+      case 'not_driven_by_polpo':
+      case 'campaign_session':
+      case 'browser_session':
+      case 'too_many_messages': return 409;
+      case 'invalid_from':
+      case 'invalid_for':
+      case 'invalid_text': return 400;
+      default: return 500;
+    }
+  }
+
+  /** The session a message is for; null after responding. */
+  function messageInstance(req, res) {
+    if (!messages) {
+      res.status(503).json({ error: 'messages_not_enabled' });
+      return null;
+    }
+    if (!sessionControl.INSTANCE_ID_RE.test(req.params.id)) {
+      res.status(400).json({ error: 'invalid_instance_id' });
+      return null;
+    }
+    const inst = findInstance(req.params.id);
+    if (!inst) {
+      res.status(404).json({ error: 'instance_not_found' });
+      return null;
+    }
+    if (NOT_DRIVABLE.has(sessionControl.originOf(inst))) {
+      res.status(400).json({ error: 'not_a_coding_session', origin: sessionControl.originOf(inst) });
+      return null;
+    }
+    return inst;
+  }
+
+  // POST /v1/instances/:id/messages { from, for?, text }
+  router.post('/instances/:id/messages', messageLimiter, smallJson, (req, res) => {
+    const inst = messageInstance(req, res);
+    if (!inst) return;
+    const body = req.body || {};
+    const client = clientLabelFor(req, body);
+    const out = messages.submit(inst.id, { from: body.from, for: body.for, text: body.text, client });
+    if (!out.ok) return res.status(messageStatus(out.error)).json({ error: out.error, message: out.message });
+    log.info('Message ' + out.message.messageId + ' for ' + inst.id + ' from ' + out.message.from + ' via gateway:' + client + ': ' + out.message.status);
+    res.status(202).json(out.message);
+  });
+
+  // GET /v1/instances/:id/messages/:messageId: what became of a message.
+  router.get('/instances/:id/messages/:messageId', catalogueLimiter, (req, res) => {
+    const inst = messageInstance(req, res);
+    if (!inst) return;
+    const id = String(req.params.messageId);
+    const m = MESSAGE_ID_RE.test(id) ? messages.get(id) : null;
+    if (!m || m.instanceId !== inst.id) return res.status(404).json({ error: 'message_not_found' });
+    res.json(m);
   });
 
   // ---- Answering approvals (opt-in) ----

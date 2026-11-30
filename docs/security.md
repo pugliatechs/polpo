@@ -32,6 +32,7 @@ A developer machine usually also holds SSH keys, cloud tokens and `.env` files. 
 | WebSocket `role=agent` | polpo's own sessions, hooks, bridges | the agent token, as an `Authorization: Bearer` header |
 | `/api/permission-request` | the permission server inside each Claude session | Bearer token |
 | `/v1/*` | external software (bots, CI, scripts) | the gateway Bearer key, always |
+| `/v1/instances/:id/messages` | another agent telling a live session something (`POLPO_GATEWAY_MESSAGES=1`) | the gateway key; the message then waits for you at `/api/messages` |
 | `/api/browser-grant` | the permission server inside a browser session | Bearer token |
 | Claude in Chrome, in a browser session | the session's agent, in your logged-in Chrome | every call reaches polpo's browser guard (`src/server/browser-guard.js`) |
 | Tunnels (cloudflared, ngrok, localtunnel, ssh) | the phone from anywhere | the same auth as the dashboard |
@@ -53,6 +54,7 @@ These are deliberate. Each says what an operator accepts by choosing it.
 - **A browser session acts in your Chrome profile.** It is logged in wherever you are. polpo, not the agent, decides on each browser call: an `ask` permission rule for the whole browser server sends every browser call to polpo in every permission mode (in `auto`, the CLI would otherwise let them through without asking), and polpo judges each action of a `browser_batch` itself, since the CLI's rules only see the outer call. Reading and filling are free on the session's sites only; commits need a grant you approved from a screenshot, or your answer each time. The guard does not cover the session's other tools, which is why a browser session cannot run in `auto` mode.
 - **A campaign's session loads none of your Claude settings files.** Their `allow` rules are applied before polpo is asked, so with them a campaign agent could commit, push or reach a server without an approval. Without them, whatever its permission mode does not allow comes to you; it gets only polpo's MCP server, and bypass mode is off. It never runs in `auto`: a desk session in `auto` carries over as `default`, and choosing `auto` for it is refused. It refuses messages from your other Claude Code sessions, which would reach its agent without polpo seeing them.
 - **The gateway key is a master key.** Any holder can search every session on the host (see `docs/gateway.md`).
+- **A message's sender is a claim.** With `POLPO_GATEWAY_MESSAGES=1`, a gateway caller names the sender of each message it sends, and any holder of the key can give any name. That is why every message waits for you at the dashboard, and why the agent is told the name is unverified and that a message approves nothing. Senders in `POLPO_GATEWAY_MESSAGE_SENDERS` skip the wait, so listing one trusts every holder of the key.
 
 ## Known gaps
 
@@ -62,6 +64,7 @@ Open items, so a reviewer does not rediscover them as new:
 - **localtunnel** 2.0.2 is unmaintained and pulls `axios` 0.21.4, which has known advisories. Auto-detect falls back to it (and to the loca.lt service) when cloudflared is missing.
 - **Browser pages are followed from tool results.** A redirect that lands after a result is seen at the next one, and the guard cannot tell a password field from another field: the agent is told never to type credentials, and every commit put to you says what it does and on which page.
 - **Sessions driven outside a campaign keep your settings files.** A session you take over from the dashboard, or one a gateway caller drives, still runs with your `allow` rules: a `Bash(git push:*)` rule lets it push without an approval reaching you. It also accepts messages from your other Claude Code sessions on the machine, which polpo does not record. Campaigns are isolated; the operations guard in `docs/departments.md` extends that to every driven session.
+- **Messages are let through at `/api`, which the agents can reach.** The agent token opens `/api/messages` as it opens the approval routes, and polpo's sessions hold that token for their permission server; with `--trust-localhost`, any local program reaches `/api` without one. An agent that looks for the token could let a held message through, as it could answer its own approval. Delivered, a message is text the agent acts on with the session's permission mode and, outside a campaign, your settings files' `allow` rules.
 - **`uuid` 9** has an advisory for `v3`, `v5` and `v6` with a caller-supplied buffer. Polpo only calls `v4()` without one, so it is not affected.
 
 ## Checks

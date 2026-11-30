@@ -1613,6 +1613,21 @@ h5.plan-h { font-size: 13px; }
   border: 1px solid rgba(255,255,255,0.15);
 }
 
+/* A message from another agent, not from you. */
+.msg-user.from-agent {
+  background: var(--bg-card);
+  color: var(--text);
+  border: 1px solid rgba(234,179,8,0.45);
+}
+
+.msg-sender {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--yellow);
+  margin-bottom: 4px;
+  overflow-wrap: anywhere;
+}
+
 /* Optimistic-render states.
    `.msg-pending` is applied at insertion time and cleared the instant
    the server's echo reconciles via clientMsgId. The dimmed appearance

@@ -364,10 +364,36 @@ function createServer(options = {}) {
   if (loadedCampaigns) log.info(`Loaded ${loadedCampaigns} campaign(s); running ones come back paused.`);
   if (agentMay.size) log.warn(`A PA may decide these campaign decisions on its own: ${[...agentMay].join(', ')}`);
 
+  // Messages from other agents into live sessions (docs/gateway.md,
+  // "Messages"): held for you until you let them through. A bad setting
+  // stops polpo rather than holding or letting through something else.
+  let sessionMessages = null;
+  if (process.env.POLPO_GATEWAY_MESSAGES === '1') {
+    if (options.gateway) {
+      const { SessionMessages, parseAutoDeliverSenders, parseTtlMinutes } = require('./session-messages');
+      const autoDeliverSenders = parseAutoDeliverSenders(process.env.POLPO_GATEWAY_MESSAGE_SENDERS);
+      sessionMessages = new SessionMessages({
+        instanceManager,
+        sessionController,
+        browserGuard,
+        autoDeliverSenders,
+        ttlMinutes: parseTtlMinutes(process.env.POLPO_GATEWAY_MESSAGE_TTL_MINUTES),
+      });
+      log.warn('Gateway callers may send messages to live sessions; each waits for you at the dashboard (POLPO_GATEWAY_MESSAGES=1).');
+      if (autoDeliverSenders.size) {
+        log.warn(`Messages that name these senders reach the agent without your review: ${[...autoDeliverSenders].join(', ')}. `
+          + 'The name is a claim: anyone with the gateway key can give it.');
+      }
+    } else {
+      log.warn('POLPO_GATEWAY_MESSAGES=1 needs the gateway (--gateway); ignored.');
+    }
+  }
+
   app.use('/api', createApiRouter(instanceManager, getAuthState, pushManager, outboxManager, () => tunnelInfo, sessionController,
     {
       approvals,
       campaigns,
+      sessionMessages,
       gatewayApprovals: gatewayApprovals && process.env.POLPO_GATEWAY_SESSION_CONTROL === '1',
       browserGuard,
       screenshotMaxBytes,
@@ -470,6 +496,7 @@ function createServer(options = {}) {
       approvals,
       approvalControl: gatewayApprovals,
       browserGuard,
+      messages: sessionMessages,
     }));
     if (process.env.POLPO_GATEWAY_SESSION_CONTROL === '1') {
       if (gatewayPermissionModes.size) {
@@ -511,6 +538,17 @@ function createServer(options = {}) {
   });
   campaigns.on('decision_closed', (decision) => wss.broadcastToDashboards({ type: 'campaign:decision_closed', decision }));
   campaigns.on('gate', (e) => wss.broadcastToDashboards({ type: 'campaign:gate', campaignId: e.campaignId, run: e.run }));
+
+  // A message waiting for you reaches the dashboard live and the phone
+  // as a push notification; its later states update the dashboard.
+  if (sessionMessages) {
+    sessionMessages.on('held', (m) => {
+      wss.broadcastToDashboards({ type: 'session_message:held', message: m });
+      pushManager.sendToAll('Message from ' + m.from, String(m.text).split('\n')[0].slice(0, 180),
+        'message-' + m.messageId).catch(() => {});
+    });
+    sessionMessages.on('update', (m) => wss.broadcastToDashboards({ type: 'session_message:update', message: m }));
+  }
 
   // Alien Mind meta-agent (opt-in: POLPO_MIND=1). When --gateway is on
   // it was already created above. This block is the dashboard-only path.
@@ -571,6 +609,7 @@ function createServer(options = {}) {
         if (gatewayState.uploadStore) try { gatewayState.uploadStore.destroy(); } catch {}
       }
       return new Promise((resolve) => {
+        if (sessionMessages) sessionMessages.stop();
         if (wss.scanner) wss.scanner.stop();
         if (wss.codexScanner) wss.codexScanner.stop();
         if (wss.geminiScanner) wss.geminiScanner.stop();

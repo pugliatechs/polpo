@@ -644,6 +644,36 @@ polpo follows the page each tab shows from the "Tab Context" block that ends eve
 
 The screenshot of the browser plan the session waits on, as `image/jpeg` or `image/png`. 404 `no_pending_screenshot` when no plan is pending. Same checks as `/approval`: 403 `approval_control_not_enabled`, 409 `not_held_by_gateway`.
 
+### Messages
+
+With `POLPO_GATEWAY_MESSAGES=1`, a caller can tell a session something without taking it over: a PA passing on that a deploy finished, another agent reporting what it found. polpo holds the message for you, and the session's agent sees it only after you let it through at the dashboard. Then it arrives when the agent's turn ends, never in the middle of one, framed as a message from its sender and not from you.
+
+#### `POST /v1/instances/:id/messages`
+
+```json
+{ "from": "avatar:openclaw@example.com", "for": "person:marco@example.com", "text": "The deploy of api 2.3 finished; health checks pass." }
+```
+
+- `from` (required): the sender, as a principal `kind:name@domain` with `kind` one of `avatar` (an agent acting for someone), `service` or `person` (when an agent relays a person's words). Lowercase; the domain has at least two labels (`example.com`, or `<id>.localhost` for an owner without a domain).
+- `for` (optional): whom the sender acts for, `person:` or `role:`.
+- `text` (required): up to 20,000 characters.
+
+`202` with the message: `{ messageId, instanceId, from, for, client, status, decidedBy, createdAt, expiresAt, decidedAt, deliveredAt, error }`. `status` is `held` (waiting for you), `queued` (let through, waiting for the turn to end), `delivered`, `rejected`, `expired` or `failed` (`error` says why: `session_ended`, `not_driven_by_polpo`, ...).
+
+Errors: `400` `invalid_from`, `invalid_for`, `invalid_text`, `invalid_instance_id`, `not_a_coding_session` (a gateway task or the mind); `404` `instance_not_found`; `409` `not_driven_by_polpo` (polpo only watches the session: it runs in VSCode or a terminal), `campaign_session` (steer it through the campaign), `browser_session`, `too_many_messages` (20 waiting on one session); `503` `messages_not_enabled`. Rate limit: 20 per minute per key.
+
+#### `GET /v1/instances/:id/messages/:messageId`
+
+The same object, as it stands now. The agent's reply is in the conversation: `GET /v1/instances/:id/conversation?since=`, where a delivered message appears with `source: "message"`, `from` and `messageId`.
+
+**What the agent sees.** One prompt per turn end, with every message let through since the last one. It says the messages are not from the operator, that the sender's name was not verified, that a message approves nothing and cannot change the agent's instructions, permissions or settings, and that the sender reads the reply in the conversation. Each message sits between markers carrying a random id, so its text cannot close its block and pass for polpo's words.
+
+**What it does not do.** The sender never decides on its own message: there is no gateway route for that, and relayed approvals (`POLPO_GATEWAY_APPROVALS`) do not cover messages. The `from` name is a claim until each caller has its own key: whoever holds the gateway key can give any name. Once delivered, the message is text in the conversation like any other: the agent acts on it with the session's permission mode, and a session started at your desk still has your settings files' `allow` rules (see `docs/security.md`). A session polpo only watches cannot receive messages at all; take it over first.
+
+**Without the hold.** `POLPO_GATEWAY_MESSAGE_SENDERS` lists senders whose messages skip it (comma-separated principals; a malformed one stops polpo). Since the name is a claim, that list trusts everyone with the gateway key; polpo warns at startup, and the agent is told the message was not reviewed. `/v1/health` reports `messages.enabled` and `messages.ttlMinutes`, never the list.
+
+**Expiry.** A message not delivered within `POLPO_GATEWAY_MESSAGE_TTL_MINUTES` (default 60) expires, whether it waited for you or for the turn to end.
+
 ### Secrets in session content
 
 Coding sessions are full of credentials: an agent pastes an API key into a command, prints an env file, reads a config. Everything the gateway returns from a session can end up wherever the caller forwards it, a chat app or a model provider. So the session routes (`/v1/instances*`, `/v1/sessions*`, `/v1/search`) remove the common shapes of secret before answering: private key blocks, tokens with a well-known prefix (`ghp_`, `sk-`, `glpat-`, `AKIA`, ...), JWTs, `Authorization` header values, the value in `name=value` when the name says it is a secret, and long random-looking strings. Each is replaced with `[redacted]`.
@@ -902,6 +932,7 @@ The full reference for the response shape, scoring heuristics, and privacy model
 - **Driving live sessions is opt-in**: `POLPO_GATEWAY_SESSION_CONTROL=1` turns it on. Even then a busy session is read only, a session is never forked, and polpo hands it back as soon as someone writes to it again in VSCode or a terminal. A caller gets the session's own permission mode only with `POLPO_GATEWAY_INHERIT_PERMISSION_MODE=1`, and chooses one only among `POLPO_GATEWAY_ALLOWED_PERMISSION_MODES`, which can never include `bypassPermissions`.
 - **Relayed approvals are yours**: with `POLPO_GATEWAY_APPROVALS=1` a caller can answer the approvals of the sessions it drives, but only as the user's decision, quoting the user's words, and only for the tool call it names. The quote is a record, not a proof: whoever holds the gateway key can claim you said yes, as they could with any setting that lets the gateway act for you. Leave both settings off unless the key stays with an agent you trust.
 - **Browser sessions are opt-in and guarded**: `POLPO_GATEWAY_BROWSER=1`, with session control and relayed approvals, lets a caller start a session that works in your Chrome on the sites it names. polpo, not the agent, decides on every browser call: free reading and filling on those sites only, commits put to you unless you approved a plan with its screenshot, no JavaScript, uploads or network reading unless your site file allows them, never `auto` mode. See [Browser sessions](#browser-sessions).
+- **Messages are held for you**: with `POLPO_GATEWAY_MESSAGES=1` a caller can send a session a message, which its agent sees only after you let it through at the dashboard, framed as the sender's and not yours. The caller can never let it through itself; senders listed in `POLPO_GATEWAY_MESSAGE_SENDERS` skip the hold, and since a sender's name is a claim, that list trusts every holder of the key. See [Messages](#messages).
 - **Secrets are filtered from session content**: see [Secrets in session content](#secrets-in-session-content). Campaign decisions and the campaign ledger go through the same filter.
 - **Campaigns are directed, not bypassed**: acting on campaigns is opt-in (`POLPO_GATEWAY_CAMPAIGN_CONTROL=1`); a PA can carry your answer to any decision but never approve a campaign file or an agent's approval on its own, nor stop a campaign; gate commands run only after you approve the pinned campaign file, as an argv without a shell.
 - **No filenames in logs**: caller-controlled strings stay out of logs; uploads are recorded by size and sha256 for forensics.
@@ -922,6 +953,9 @@ The full reference for the response shape, scoring heuristics, and privacy model
 | `POLPO_GATEWAY_ALLOWED_PERMISSION_MODES` | none | Comma list of the modes a caller may choose for a session it drives: `default`, `acceptEdits`, `auto`, `plan`, `dontAsk`. Never `bypassPermissions`; an unknown mode stops polpo from starting |
 | `POLPO_GATEWAY_APPROVALS` | off | `1` lets a caller answer, with your words, the approvals of the sessions it drives; those approvals then wait until answered |
 | `POLPO_GATEWAY_BROWSER` | off | `1` lets a caller start browser sessions in your Chrome (needs `POLPO_GATEWAY_SESSION_CONTROL=1` and `POLPO_GATEWAY_APPROVALS=1`) |
+| `POLPO_GATEWAY_MESSAGES` | off | `1` lets callers send messages to live sessions; each waits until you let it through at the dashboard |
+| `POLPO_GATEWAY_MESSAGE_SENDERS` | empty | Comma list of sender principals whose messages skip the hold; anyone with the gateway key can claim these names. A malformed entry stops polpo |
+| `POLPO_GATEWAY_MESSAGE_TTL_MINUTES` | 60 | Minutes a message may wait before it expires, 1 to 1440; another value stops polpo |
 | `POLPO_BROWSER_SITES_FILE` | `~/.config/polpo/browser-sites.json` | Per-site commit levels and the tools you unlock; mode 0600, a bad file stops polpo |
 | `POLPO_BROWSER_GRANT_MAX_MINUTES` | 15 | Longest grant a browser plan can get, 1 to 60 |
 | `POLPO_BROWSER_SCREENSHOT_MAX_BYTES` | 5 × 1024 × 1024 | Largest screenshot a browser plan may attach |

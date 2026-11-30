@@ -8,6 +8,7 @@ const { scanSessions, loadHistory, resolveSessionCwd } = require('./sessions');
 const { createAgent } = require('../agent/agent-factory');
 const { SessionController } = require('./session-control');
 const { PendingApprovals, DEFAULT_HOLD_MS } = require('./approvals');
+const { MESSAGE_ID_RE } = require('./session-messages');
 const { CHROME_PREFIX, GRANT_TOOL } = require('./browser-guard');
 const { readScreenshot } = require('./browser-screenshot');
 const { campaignErrorStatus } = require('../campaign');
@@ -110,6 +111,7 @@ const { normalizeTimestamp } = require('./normalize-timestamp');
  *   approvals of the sessions it drives (POLPO_GATEWAY_APPROVALS=1)
  * @param {object} [extras.browserGuard] - BrowserGuard of browser sessions
  * @param {number} [extras.screenshotMaxBytes] - cap on a plan's screenshot
+ * @param {object} [extras.sessionMessages] - SessionMessages (enables /api/messages)
  */
 function createApiRouter(instanceManager, getAuthState, pushManager, outboxManager, getTunnelInfo, sessionController, extras) {
   const router = express.Router();
@@ -133,6 +135,7 @@ function createApiRouter(instanceManager, getAuthState, pushManager, outboxManag
   const approvalHoldMs = ext.approvalHoldMs || DEFAULT_HOLD_MS;
   const gatewayApprovals = ext.gatewayApprovals === true;
   const browserGuard = ext.browserGuard || null;
+  const sessionMessages = ext.sessionMessages || null;
   const screenshotMaxBytes = ext.screenshotMaxBytes || undefined;
 
   /** How long an approval of this instance waits: held when relayed. */
@@ -1415,6 +1418,29 @@ function createApiRouter(instanceManager, getAuthState, pushManager, outboxManag
     }
     return res.status(campaignErrorStatus(out.error)).json(body);
   }
+
+  // ---- Messages from other agents (docs/gateway.md, "Messages") ----
+  // Only here, behind the dashboard's login, are they let through: the
+  // gateway caller that sent one never decides on it.
+
+  router.get('/messages', (req, res) => {
+    if (!sessionMessages) return res.json({ enabled: false, messages: [], delivered: [] });
+    res.json({ enabled: true, messages: sessionMessages.held(), delivered: sessionMessages.deliveredFrames() });
+  });
+
+  router.post('/messages/:messageId', (req, res) => {
+    if (!sessionMessages) return res.status(503).json({ error: 'messages_not_enabled' });
+    const id = String(req.params.messageId);
+    if (!MESSAGE_ID_RE.test(id)) return res.status(400).json({ error: 'invalid_message_id' });
+    const body = req.body || {};
+    const out = sessionMessages.decide(id, body.answer, 'dashboard');
+    if (!out.ok) {
+      const status = out.error === 'message_not_found' ? 404 : out.error === 'invalid_answer' ? 400 : 409;
+      return res.status(status).json({ error: out.error, message: out.message });
+    }
+    log.info('Message ' + id + ' ' + (body.answer === 'accept' ? 'let through' : 'turned down') + ' at the dashboard');
+    res.json({ message: out.message });
+  });
 
   router.get('/campaigns', (req, res) => {
     if (!campaigns) return res.json({ enabled: false, campaigns: [] });
