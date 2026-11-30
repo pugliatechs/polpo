@@ -739,8 +739,9 @@ spent budget raises a `budget` decision and never ends the campaign:
 - **Events and the webhook**, in the event format of
   [departments.md](departments.md#35-events): a sequence number, `since`
   to catch up, a stream route and a signed webhook.
-- **A principal** on every closed decision and ledger entry, next to
-  `decidedBy`; on one machine it is always the owner.
+- **Principals `by` and `for`** on every closed decision and ledger
+  entry, next to `decidedBy`, in the format of
+  [departments.md](departments.md#67-what-the-single-machine-work-must-already-respect).
 - **Verdict and budget cards** on the dashboard and the phone, checked in
   a real browser, and one end-to-end run with the real CLI.
 
