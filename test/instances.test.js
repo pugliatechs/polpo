@@ -190,7 +190,7 @@ describe('InstanceManager', () => {
 
   describe('title', () => {
     it('is set, announced, listed, and cleared', () => {
-      mgr.register({ id: 't1', name: 'Gateway: moltbot' });
+      mgr.register({ id: 't1', name: 'Gateway: my-pa' });
       assert.equal(mgr.get('t1').title, null);
       const events = [];
       mgr.on('instance:title', (e) => events.push(e));

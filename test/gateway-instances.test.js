@@ -46,8 +46,8 @@ describe('Gateway /v1/instances', () => {
   beforeEach(async () => {
     im = new InstanceManager();
     // A VSCode session polpo only watches, busy.
-    im.register({ id: 'vscode-1', name: 'fix the auth bug', type: 'vscode', project: 'fmpro',
-      cwd: '/home/u/fmpro', sessionId: 'sess-vscode', canReceivePrompts: false, firstPrompt: 'fix the auth bug' });
+    im.register({ id: 'vscode-1', name: 'fix the auth bug', type: 'vscode', project: 'myapp',
+      cwd: '/home/u/myapp', sessionId: 'sess-vscode', canReceivePrompts: false, firstPrompt: 'fix the auth bug' });
     im.updateStatus('vscode-1', 'busy');
     // A session taken over from the phone, idle.
     im.register({ id: 'phone-1', name: 'Takeover', project: 'polpo', cwd: '/home/u/polpo', sessionId: 'sess-phone' });
@@ -557,7 +557,7 @@ describe('Gateway: driving live sessions', () => {
 // common shapes of secret are removed on the way out.
 describe('Gateway: secrets in session content', () => {
   // Built at runtime so no secret-shaped literal sits in the source.
-  const FAKE_KEY = ['fmpro', 'Ab3dEf9hIj2kLm8nOp1qRs7tUv4wXy6zAB0cD-eFgH5iJk='].join('_');
+  const FAKE_KEY = ['acme', 'Ab3dEf9hIj2kLm8nOp1qRs7tUv4wXy6zAB0cD-eFgH5iJk='].join('_');
   const COMMAND = "printf '%s' '" + FAKE_KEY + "' > /tmp/.key";
   let im, h, saved;
 
@@ -565,7 +565,7 @@ describe('Gateway: secrets in session content', () => {
     saved = process.env.POLPO_GATEWAY_REDACT;
     delete process.env.POLPO_GATEWAY_REDACT;
     im = new InstanceManager();
-    im.register({ id: 'sess-inst', name: 'runner check', project: 'fmpro', sessionId: 'sess-secret',
+    im.register({ id: 'sess-inst', name: 'runner check', project: 'myapp', sessionId: 'sess-secret',
       firstPrompt: 'use the key ' + FAKE_KEY });
     im.addMessage('sess-inst', { role: 'assistant', content: 'Staging the key: ' + COMMAND });
     im.addMessage('sess-inst', { role: 'assistant', contentType: 'tool_use', content: { command: COMMAND } });

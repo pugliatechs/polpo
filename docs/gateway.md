@@ -651,7 +651,7 @@ With `POLPO_GATEWAY_MESSAGES=1`, a caller can tell a session something without t
 #### `POST /v1/instances/:id/messages`
 
 ```json
-{ "from": "avatar:openclaw@example.com", "for": "person:marco@example.com", "text": "The deploy of api 2.3 finished; health checks pass." }
+{ "from": "avatar:openclaw@example.com", "for": "person:alice@example.com", "text": "The deploy of api 2.3 finished; health checks pass." }
 ```
 
 - `from` (required): the sender, as a principal `kind:name@domain` with `kind` one of `avatar` (an agent acting for someone), `service` or `person` (when an agent relays a person's words). Lowercase; the domain has at least two labels (`example.com`, or `<id>.localhost` for an owner without a domain).

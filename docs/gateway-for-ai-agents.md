@@ -691,7 +691,7 @@ The user asks: *"On my home PC, find the most recent discussion of the auth refa
    → confirm reachable, version, activeTasks
 
 2. GET /v1/sessions/search?q=auth+refactor&limit=5
-   → [{ sessionId: "abc123", cwd: "/home/marco/dev/myapp",
+   → [{ sessionId: "abc123", cwd: "/home/alice/dev/myapp",
         project: "myapp", lastActivity: 1730000000000,
         score: 12.3, matchCount: 8,
         topSnippets: [...]
@@ -710,7 +710,7 @@ The user asks: *"On my home PC, find the most recent discussion of the auth refa
 5. POST /v1/tasks
    {
      "agentType":  "claude",
-     "cwd":        "/home/marco/dev/myapp",
+     "cwd":        "/home/alice/dev/myapp",
      "prompt":     "Read the most recent ~50 messages of session abc123 by calling out to /v1/sessions/abc123?tail=50 yourself, then write a one-paragraph markdown summary of the auth-refactor decisions to .polpo-out/auth-summary.md. Be concrete: list the affected modules and the chosen approach.",
      "captureArtifacts": true,
      "timeoutMs":  120000

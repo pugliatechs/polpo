@@ -45,7 +45,7 @@ describe('principals', () => {
   it('accepts kind:name@domain for the kinds of each field', () => {
     assert.equal(parsePrincipal('avatar:openclaw@example.com', SENDER_KINDS), 'avatar:openclaw@example.com');
     assert.equal(parsePrincipal('service:polpo.p7f3k2q@p7f3k2q.localhost', SENDER_KINDS), 'service:polpo.p7f3k2q@p7f3k2q.localhost');
-    assert.equal(parsePrincipal('person:marco@example.com', SENDER_KINDS), 'person:marco@example.com');
+    assert.equal(parsePrincipal('person:alice@example.com', SENDER_KINDS), 'person:alice@example.com');
     assert.equal(parsePrincipal('role:marketing@example.com', FOR_KINDS), 'role:marketing@example.com');
   });
 
@@ -82,7 +82,7 @@ describe('SessionMessages', () => {
   it('holds a message for the operator: the agent gets nothing yet', () => {
     const held = [];
     t.sm.on('held', (m) => held.push(m));
-    const out = t.sm.submit('desk-1', { from: SENDER, for: 'person:marco@example.com', text: 'The build on main is red.', client: 'openclaw' });
+    const out = t.sm.submit('desk-1', { from: SENDER, for: 'person:alice@example.com', text: 'The build on main is red.', client: 'openclaw' });
     assert.equal(out.ok, true);
     assert.equal(out.message.status, 'held');
     assert.match(out.message.messageId, /^msg_[0-9a-f]{16}$/);

@@ -35,7 +35,7 @@ describe('redactSecrets', () => {
   });
 
   it('removes a key pasted into a command', () => {
-    const key = j('fmpro', '_', RANDOM);
+    const key = j('acme', '_', RANDOM);
     redacts("umask 077; printf '%s' '" + key + "' > /tmp/.key", key);
   });
 
@@ -98,14 +98,14 @@ describe('redactSecrets', () => {
 
   it('can be turned off', () => {
     process.env.POLPO_GATEWAY_REDACT = '0';
-    const key = j('fmpro', '_', RANDOM);
+    const key = j('acme', '_', RANDOM);
     assert.equal(redactSecrets(key).text, key);
   });
 });
 
 describe('redactDeep', () => {
   it('redacts strings inside content blocks without touching the input', () => {
-    const key = j('fmpro', '_', RANDOM);
+    const key = j('acme', '_', RANDOM);
     const blocks = [{ type: 'tool_use', input: { command: 'echo ' + key } }, { type: 'text', text: 'ok' }];
     const out = redactDeep(blocks);
     assert.ok(!JSON.stringify(out).includes(key));

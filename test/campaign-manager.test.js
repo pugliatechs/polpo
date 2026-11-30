@@ -532,7 +532,7 @@ describe('CampaignManager', () => {
 
   it('keeps secrets out of the ledger and decisions', async () => {
     const c = await approved();
-    const key = ['fmpro', '_', 'Ab3dEf9hIj2kLm8nOp1qRs7tUv4wXy6zAB0cD-eFgH5iJk='].join('');
+    const key = ['acme', '_', 'Ab3dEf9hIj2kLm8nOp1qRs7tUv4wXy6zAB0cD-eFgH5iJk='].join('');
     const d = mgr.approvalRequested('storage-engine', c.instanceId, { toolUseId: 'tu-5', tool: 'Bash', command: "printf '%s' '" + key + "' > /tmp/k" });
     assert.ok(!d.text.includes(key));
     im.updateStatus(c.instanceId, 'idle');
