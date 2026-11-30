@@ -47,13 +47,19 @@ function browserInstructions(sites) {
 }
 
 /**
- * Settings polpo adds to an isolated session (a campaign's). The CLI adds
- * a co-author line to the agent's commits by default; a campaign's commits
- * are yours, judged by your verdicts, so polpo turns it off unless
- * POLPO_CAMPAIGN_ATTRIBUTION=1 keeps the CLI's default.
+ * Settings polpo adds to an isolated session (a campaign's).
+ *
+ * Any other CLI session of the same OS user can message a session on this
+ * machine (cross-session messaging), and polpo would neither see nor record
+ * it; an isolated
+ * session takes text only from polpo, so it refuses those messages.
+ *
+ * The CLI adds a co-author line to the agent's commits by default; a
+ * campaign's commits are yours, judged by your verdicts, so polpo turns it
+ * off unless POLPO_CAMPAIGN_ATTRIBUTION=1 keeps the CLI's default.
  */
 function isolatedSettings(env) {
-  const out = {};
+  const out = { crossSessionInbound: 'refuse' };
   if ((env || {}).POLPO_CAMPAIGN_ATTRIBUTION !== '1') out.attribution = { commit: '', pr: '' };
   return out;
 }

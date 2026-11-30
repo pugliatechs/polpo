@@ -371,6 +371,8 @@ The browser work settled the mechanism (see
   campaign sessions already do: the operator's `allow` rules are applied
   before polpo is asked, and a campaign agent's `git commit` went through
   them unseen.
+- It refuses messages from other Claude Code sessions on the machine, as
+  campaign sessions do: text reaches the agent only through polpo.
 - The policy lives in the host's configuration, outside every department
   folder, and the agent cannot edit it.
 

@@ -700,6 +700,12 @@ campaign's commits are yours, judged by your verdicts, so its session
 runs with attribution off; `POLPO_CAMPAIGN_ATTRIBUTION=1` on the host
 keeps the CLI's default.
 
+Any other Claude Code session you run on the same machine can message a
+session there (Claude Code's cross-session messaging), and polpo would
+neither see nor record what it said. A campaign's session takes text only
+from polpo, so it refuses those messages (`crossSessionInbound: refuse`);
+the sender is told the message was refused.
+
 ### Budgets
 
 Per milestone, counted from the moment it starts:

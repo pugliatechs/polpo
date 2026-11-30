@@ -60,6 +60,7 @@ describe('WrappedAgent without the settings files', () => {
     const settings = JSON.parse(valueOf(args, '--settings'));
     assert.equal(settings.permissions.disableBypassPermissionsMode, 'disable');
     assert.deepEqual(settings.attribution, { commit: '', pr: '' }, 'no co-author line on the agent\'s commits');
+    assert.equal(settings.crossSessionInbound, 'refuse', 'no message from another session reaches it');
     assert.equal(valueOf(args, '--permission-mode'), 'acceptEdits');
     assert.equal(valueOf(args, '--permission-prompt-tool'), 'mcp__polpo__polpo_approve');
   });
@@ -85,15 +86,18 @@ describe('WrappedAgent without the settings files', () => {
     const settings = JSON.parse(valueOf(args, '--settings'));
     assert.deepEqual(settings.permissions.ask, cli.askTools);
     assert.deepEqual(settings.attribution, { commit: '', pr: '' });
+    assert.equal(settings.crossSessionInbound, 'refuse');
   });
 
   it('keeps the CLI\'s attribution only when the host asks for it', async () => {
-    assert.deepEqual(isolatedSettings({}), { attribution: { commit: '', pr: '' } });
-    assert.deepEqual(isolatedSettings({ POLPO_CAMPAIGN_ATTRIBUTION: '1' }), {});
-    assert.deepEqual(isolatedSettings({ POLPO_CAMPAIGN_ATTRIBUTION: 'yes' }), { attribution: { commit: '', pr: '' } }, 'only 1 keeps it');
+    assert.deepEqual(isolatedSettings({}), { crossSessionInbound: 'refuse', attribution: { commit: '', pr: '' } });
+    assert.deepEqual(isolatedSettings({ POLPO_CAMPAIGN_ATTRIBUTION: '1' }), { crossSessionInbound: 'refuse' }, 'messages stay refused');
+    assert.deepEqual(isolatedSettings({ POLPO_CAMPAIGN_ATTRIBUTION: 'yes' }), { crossSessionInbound: 'refuse', attribution: { commit: '', pr: '' } }, 'only 1 keeps it');
     const cli = browserCliArgs([]);
     const args = await spawnAndReadArgs(agent({ browser: { sites: ['httpbin.org'], cli } }, 'test-wrapped-isolated-browser'));
-    assert.equal(JSON.parse(valueOf(args, '--settings')).attribution, undefined, 'a session that is not isolated is left alone');
+    const plain = JSON.parse(valueOf(args, '--settings'));
+    assert.equal(plain.attribution, undefined, 'a session that is not isolated is left alone');
+    assert.equal(plain.crossSessionInbound, undefined);
   });
 
   it('a change applies from the next process', () => {
