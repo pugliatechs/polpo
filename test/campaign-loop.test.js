@@ -160,6 +160,15 @@ describe('Campaign loop', () => {
     assert.match(prompts()[0], /ask with your question tool/);
     assert.equal(c.progress.milestone, 'm1-format');
     assert.equal(c.progress.startCommit, 'c0');
+    assert.equal(ctl.calls.start[0].isolateSettings, true, 'never with the desk\'s settings files');
+  });
+
+  it('records a desk mode the session did not keep', async () => {
+    const start = ctl.start;
+    ctl.start = async (o) => Object.assign(await start(o), { droppedMode: 'auto' });
+    const c = await started();
+    const e = mgr.ledgerSince(c.id, 0, 1000).entries.find((x) => x.kind === 'permission_mode_dropped');
+    assert.equal(e.mode, 'auto');
   });
 
   it('gates a turn that changed the files and sends a failure back', async () => {
@@ -248,24 +257,70 @@ describe('Campaign loop', () => {
     assert.match(lastPrompt(), /write the decisions and requirements/);
     assert.equal(c.writeBack, 'm1-format');
     await turn(c, { commit: 'c2' });
-    assert.equal(c.activeMilestone, 'm2-recovery');
+    await waitFor(() => c.activeMilestone === 'm2-recovery', 'the next milestone');
     assert.equal(c.writeBack, null);
     assert.equal(c.progress.startCommit, 'c2');
     assert.match(lastPrompt(), /previous milestone .* was accepted/);
     assert.match(lastPrompt(), /Crash recovery/);
-    assert.equal(gate.started.length, 1, 'the write-back turn is not gated');
+    assert.equal(gate.started.length, 2, 'the write-back changed the tree, so it is gated again');
 
     await turn(c, { commit: 'c3' });
     v = await waitFor(() => pending(c, 'verdict')[0]);
     out = await mgr.answer(c.id, v.decisionId, { answer: 'accept', channel: 'dashboard', decidedBy: 'user' });
     assert.match(lastPrompt(), /ends the campaign/);
     await turn(c, { commit: 'c4' });
-    assert.equal(c.status, 'completed');
+    await waitFor(() => c.status === 'completed', 'the end of the campaign');
     assert.deepEqual(ctl.calls.handOver.map((h) => h.heldBy), ['dashboard']);
     assert.ok(ledgerKinds(c).includes('milestone_started'));
     assert.ok(ledgerKinds(c).includes('completed'));
     assert.equal(mgr.prompt(c.id, 'more').error, 'not_active');
     assert.equal(mgr.runGate(c.id).error, 'campaign_stopped');
+  });
+
+  it('withdraws the acceptance when the write-back breaks the gate, and asks again once it passes', async () => {
+    gate = scriptedGate([PASS, FAIL(7), PASS]);
+    mgr.destroy();
+    mgr = makeManager();
+    const c = await started();
+    await turn(c, { commit: 'c1' });
+    const v = await waitFor(() => pending(c, 'verdict')[0]);
+    await mgr.answer(c.id, v.decisionId, { answer: 'accept', channel: 'dashboard', decidedBy: 'user' });
+    await turn(c, { commit: 'c2' });
+    await waitFor(() => ledgerKinds(c).includes('write_back_failed'), 'the withdrawn acceptance');
+    assert.equal(c.writeBack, null);
+    assert.equal(c.activeMilestone, 'm1-format');
+    assert.match(lastPrompt(), /write-back broke the gate, so milestone m1-format is not accepted yet/);
+    assert.match(lastPrompt(), /FAIL fixture_7/);
+    assert.equal(pending(c, 'verdict').length, 0);
+    await turn(c, { commit: 'c3' });
+    const again = await waitFor(() => pending(c, 'verdict')[0], 'a new verdict');
+    assert.notEqual(again.decisionId, v.decisionId);
+    assert.equal(again.details.commit, 'c3');
+  });
+
+  it('advances without a gate when the write-back changed nothing', async () => {
+    const c = await started();
+    await turn(c, { commit: 'c1' });
+    const v = await waitFor(() => pending(c, 'verdict')[0]);
+    await mgr.answer(c.id, v.decisionId, { answer: 'accept', channel: 'dashboard', decidedBy: 'user' });
+    await turn(c, null);
+    await waitFor(() => c.activeMilestone === 'm2-recovery', 'the next milestone');
+    assert.equal(gate.started.length, 1);
+  });
+
+  it('refuses a verdict while the agent is working', async () => {
+    const c = await started();
+    await turn(c, { commit: 'c1' });
+    const v = await waitFor(() => pending(c, 'verdict')[0]);
+    im.updateStatus(c.instanceId, 'busy');
+    const out = await mgr.answer(c.id, v.decisionId, { answer: 'accept', channel: 'dashboard', decidedBy: 'user' });
+    assert.equal(out.error, 'session_busy');
+    assert.equal(v.status, 'pending');
+    assert.equal(c.writeBack || null, null);
+    im.updateStatus(c.instanceId, 'idle', { stopReason: 'end_turn' });
+    await settle();
+    const ok = await mgr.answer(c.id, v.decisionId, { answer: 'accept', channel: 'dashboard', decidedBy: 'user' });
+    assert.equal(ok.ok, true, JSON.stringify(ok));
   });
 
   it('rejects with a reason and redirects', async () => {

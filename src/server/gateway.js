@@ -503,7 +503,8 @@ function createGatewayRouter(opts) {
       case 'invalid_permission_mode':
       case 'permission_mode_unsupported':
       case 'browser_unsupported':
-      case 'browser_auto_mode': return 400;
+      case 'browser_auto_mode':
+      case 'isolated_auto_mode': return 400;
       case 'browser_not_enabled': return 403;
       case 'agent_not_connected': return 502;
       default: return 500;

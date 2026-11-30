@@ -170,6 +170,9 @@ describe('SessionController', () => {
       releaseProcess() { this.released++; },
       modes: [],
       setClaudePermissionMode(m) { this.modes.push(m); },
+      isolateSettings: opts.isolateSettings === true,
+      isolations: [],
+      setIsolateSettings(on) { this.isolations.push(on); this.isolateSettings = on === true; },
     };
     agents.push(agent);
     return agent;
@@ -342,6 +345,39 @@ describe('SessionController', () => {
       assert.equal(im.get(id).permissionMode, null);
     });
 
+    it('never carries auto into a campaign\'s session, and says so', async () => {
+      discovered('idle');
+      const out = await ctl.takeover('vscode-1', { heldBy: 'campaign:demo', inheritPermissionMode: true, isolateSettings: true });
+      assert.equal(out.ok, true);
+      assert.equal(out.droppedMode, 'auto');
+      assert.equal(agents[0].opts.claudePermissionMode, undefined);
+      assert.equal(im.get(out.instanceId).permissionMode, null);
+      assert.ok(im.get(out.instanceId).conversation.some((m) => m.role === 'system' && /ran in auto mode at the desk/.test(m.content)));
+    });
+
+    it('refuses auto chosen for a campaign\'s session, at start, takeover and later', async () => {
+      const started = await ctl.start({ cwd: tmp, heldBy: 'campaign:demo', isolateSettings: true, permissionMode: 'auto' });
+      assert.equal(started.error, 'isolated_auto_mode');
+      discovered('idle');
+      const taken = await ctl.takeover('vscode-1', { heldBy: 'campaign:demo', isolateSettings: true, permissionMode: 'auto' });
+      assert.equal(taken.error, 'isolated_auto_mode');
+      assert.equal(agents.length, 0, 'nothing spawned');
+      const id = (await ctl.takeover('vscode-1', { heldBy: 'campaign:demo', isolateSettings: true })).instanceId;
+      assert.equal(ctl.setPermissionMode(id, 'auto', { by: 'gateway:pa' }).error, 'isolated_auto_mode');
+      assert.equal(ctl.setPermissionMode(id, 'acceptEdits').ok, true, 'other modes are still yours to choose');
+    });
+
+    it('keeps other desk modes in a campaign\'s session', async () => {
+      writeTranscript(transcript, [
+        entry('v0', 'claude-vscode', { type: 'user', permissionMode: 'acceptEdits' }),
+        entry('v1', 'claude-vscode', { message: { content: 'x', stop_reason: 'end_turn' } }),
+      ]);
+      discovered('idle');
+      const out = await ctl.takeover('vscode-1', { heldBy: 'campaign:demo', inheritPermissionMode: true, isolateSettings: true });
+      assert.equal(out.droppedMode, undefined);
+      assert.equal(agents[0].opts.claudePermissionMode, 'acceptEdits');
+    });
+
     it('applies to a session resumed from the catalogue', async () => {
       ctl = new SessionController({
         instanceManager: im, createAgent: agentFactory, hubPort: 7890,
@@ -350,6 +386,36 @@ describe('SessionController', () => {
       const out = await ctl.resume('sess-1', { cwd: tmp, inheritPermissionMode: true });
       assert.equal(agents[0].opts.claudePermissionMode, 'auto');
       assert.equal(im.get(out.instanceId).permissionMode, 'auto');
+    });
+  });
+
+  // A campaign's session must not load the desk's settings files: their
+  // allow rules ran git push and ssh without polpo seeing them.
+  describe('settings files', () => {
+    it('start, takeover and resume pass the holder\'s choice to the agent', async () => {
+      await ctl.start({ cwd: tmp, heldBy: 'campaign:demo', isolateSettings: true });
+      await ctl.start({ cwd: tmp });
+      assert.equal(agents[0].opts.isolateSettings, true);
+      assert.equal(agents[1].opts.isolateSettings, false);
+      discovered('idle');
+      await ctl.takeover('vscode-1', { heldBy: 'campaign:demo', isolateSettings: true });
+      assert.equal(agents[2].opts.isolateSettings, true);
+      const resumed = new SessionController({
+        instanceManager: im, createAgent: agentFactory, hubPort: 7890,
+        sessions: { findSessionFile: (id) => (id === 'sess-2' ? transcript : null) },
+      });
+      await resumed.resume('sess-2', { cwd: tmp, isolateSettings: true });
+      assert.equal(agents[3].opts.isolateSettings, true);
+    });
+
+    it('a running agent follows its new holder', async () => {
+      discovered('idle');
+      const id = (await ctl.takeover('vscode-1', { heldBy: 'dashboard' })).instanceId;
+      im.get(id).transcriptPath = transcript;
+      ctl.sendPrompt(id, 'x');                       // handed back
+      const again = await ctl.takeover(id, { heldBy: 'campaign:demo', isolateSettings: true });
+      assert.equal(again.retaken, true);
+      assert.deepEqual(agents[0].isolations, [true]);
     });
   });
 

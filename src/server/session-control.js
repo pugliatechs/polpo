@@ -352,6 +352,11 @@ function parseAllowedPermissionModes(value) {
  * The mode to run in when a caller chose one: null for 'default'.
  * @returns {{ok: true, mode: ?string} | {ok: false, error: string, message: string}}
  */
+function isolatedAutoRefusal() {
+  return fail('isolated_auto_mode', 'A campaign session cannot run in auto mode: auto approves on its own '
+    + 'what polpo would ask you about. Use default or acceptEdits.');
+}
+
 function chosenMode(mode) {
   if (!CHOOSABLE_PERMISSION_MODES.has(mode)) {
     return fail('invalid_permission_mode', 'permissionMode must be one of: ' + [...CHOOSABLE_PERMISSION_MODES].join(', ') + '.');
@@ -547,6 +552,38 @@ class SessionController {
     if (agent && typeof agent.setClaudePermissionMode === 'function') agent.setClaudePermissionMode(mode);
   }
 
+  /**
+   * Whether a running agent loads the operator's settings files: the new
+   * holder decides, as with the permission mode (a campaign never does).
+   */
+  _applyIsolation(agent, on) {
+    if (agent && typeof agent.setIsolateSettings === 'function') agent.setIsolateSettings(on === true);
+  }
+
+  /**
+   * The mode an isolated session (a campaign's) runs in. Never auto: it
+   * approves on its own most of what polpo would otherwise ask you about,
+   * which is what isolation is there to prevent. A mode the caller chose
+   * is refused; one carried over from the desk falls back to default.
+   * @returns {{ok: true, mode: ?string, dropped: ?string} | {ok: false}}
+   */
+  _isolatedMode(mode, o) {
+    if (o.isolateSettings !== true || mode !== 'auto') return { ok: true, mode, dropped: null };
+    if (o.permissionMode !== undefined) return isolatedAutoRefusal();
+    return { ok: true, mode: null, dropped: 'auto' };
+  }
+
+  /** Tell the conversation that the desk's auto mode was not carried over. */
+  _noteDroppedMode(instanceId, dropped) {
+    if (!dropped) return;
+    this.instanceManager.addMessage(instanceId, {
+      role: 'system',
+      content: 'This session ran in ' + dropped + ' mode at the desk. A campaign does not: it runs in default mode, '
+        + 'so what the agent does comes to you for approval.',
+      source: 'polpo',
+    });
+  }
+
   /** Whether the handback check applies: a Claude JSONL transcript. */
   _guarded(inst) {
     return !!inst && (!inst.agentType || inst.agentType === 'claude');
@@ -711,6 +748,7 @@ class SessionController {
     }
     const agent = this.agentFor(inst);
     if (!agent) return fail('agent_not_connected', 'The agent for this session is not connected.');
+    if (chosen.mode === 'auto' && agent.isolateSettings === true) return isolatedAutoRefusal();
     this._applyPermissionMode(agent, chosen.mode);
     this.instanceManager.setControl(instanceId, { permissionMode: chosen.mode });
     this.instanceManager.addMessage(instanceId, {
@@ -757,6 +795,9 @@ class SessionController {
     } else if (this._guarded(inst)) {
       mode = this._permissionModeFor(this.transcriptPathFor(inst), o.inheritPermissionMode);
     }
+    const isolated = this._isolatedMode(mode, o);
+    if (!isolated.ok) return isolated;
+    mode = isolated.mode;
 
     // A session polpo already runs an agent for (taken over earlier and
     // handed back, or open twice): reclaim it rather than spawning another.
@@ -769,8 +810,10 @@ class SessionController {
       }
       // The new holder may not be allowed the mode the last one had.
       this._applyPermissionMode(existing, mode);
+      this._applyIsolation(existing, o.isolateSettings);
       this._hold(existing.instanceId, o.heldBy, mode);
-      return { ok: true, instanceId: existing.instanceId, retaken: true };
+      this._noteDroppedMode(existing.instanceId, isolated.dropped);
+      return { ok: true, instanceId: existing.instanceId, retaken: true, droppedMode: isolated.dropped || undefined };
     }
     if (existing) this._forget(inst.sessionId, existing);
 
@@ -784,6 +827,7 @@ class SessionController {
       serverUrl: this._serverUrl(o.serverUrl),
       token: this._authToken(),
       claudePermissionMode: mode || undefined,
+      isolateSettings: o.isolateSettings === true,
     });
     await agent.start();
     this.track(inst.sessionId, agent);
@@ -800,7 +844,8 @@ class SessionController {
     }
     this.instanceManager.unregister(instanceId);
     this._hold(agent.instanceId, o.heldBy, mode);
-    return { ok: true, instanceId: agent.instanceId };
+    this._noteDroppedMode(agent.instanceId, isolated.dropped);
+    return { ok: true, instanceId: agent.instanceId, droppedMode: isolated.dropped || undefined };
   }
 
   /**
@@ -836,12 +881,17 @@ class SessionController {
       }
       mode = this._permissionModeFor(p, o.inheritPermissionMode);
     }
+    const isolated = this._isolatedMode(mode, o);
+    if (!isolated.ok) return isolated;
+    mode = isolated.mode;
 
     const existing = this.agents.get(sessionId);
     if (existing && this._agentAlive(existing)) {
       this._applyPermissionMode(existing, mode);
+      this._applyIsolation(existing, o.isolateSettings);
       this._hold(existing.instanceId, o.heldBy, mode);
-      return { ok: true, instanceId: existing.instanceId, alreadyRunning: true };
+      this._noteDroppedMode(existing.instanceId, isolated.dropped);
+      return { ok: true, instanceId: existing.instanceId, alreadyRunning: true, droppedMode: isolated.dropped || undefined };
     }
     if (existing) this._forget(sessionId, existing);
 
@@ -868,26 +918,30 @@ class SessionController {
       serverUrl: this._serverUrl(o.serverUrl),
       token: this._authToken(),
       claudePermissionMode: mode || undefined,
+      isolateSettings: o.isolateSettings === true,
     });
     await agent.start();
     this.track(sessionId, agent);
     // Set the session id right away so the dashboard can dedup.
     this.instanceManager.setSessionInfo(agent.instanceId, resumeId, null);
     this._hold(agent.instanceId, o.heldBy, mode);
-    return { ok: true, instanceId: agent.instanceId };
+    this._noteDroppedMode(agent.instanceId, isolated.dropped);
+    return { ok: true, instanceId: agent.instanceId, droppedMode: isolated.dropped || undefined };
   }
 
   /**
    * Start a new session polpo drives.
    *
    * @param {object} opts - { agentType, cwd, name, model, serverUrl, heldBy,
-   *   permissionMode, browser }
+   *   permissionMode, browser, isolateSettings }
    *   `heldBy` marks it as held from the start, as a takeover would.
    *   `permissionMode` is a mode the caller chose; the caller checks it is
    *   allowed. `browser` is { sites } (already parsed): the session runs
    *   with Claude in Chrome under polpo's browser guard. Never 'auto': the
    *   guard covers the browser tools only, and auto would run every other
-   *   tool without asking.
+   *   tool without asking. `isolateSettings` starts it without the
+   *   operator's settings files (a campaign's session); takeover() and
+   *   resume() take it too.
    */
   async start(opts) {
     const o = opts || {};
@@ -909,6 +963,7 @@ class SessionController {
       }
       browser = { sites: o.browser.sites.slice(), cli: null };
     }
+    if (o.isolateSettings === true && mode === 'auto') return isolatedAutoRefusal();
     const agent = this._createAgentFn()(agentType, {
       name: o.name || ('Session (' + path.basename(o.cwd || '') + ')'),
       cwd: o.cwd,
@@ -917,6 +972,7 @@ class SessionController {
       token: this._authToken(),
       claudePermissionMode: mode || undefined,
       browser: browser || undefined,
+      isolateSettings: o.isolateSettings === true,
     });
     await agent.start();
     this.track(agent.instanceId, agent);

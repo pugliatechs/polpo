@@ -662,7 +662,7 @@ then.
 
 | Answer | What happens |
 |---|---|
-| `accept` | Recorded. The agent is told to write the milestone's decisions and requirements back into the documents, plan and regression suite. When that turn ends the next milestone starts with its briefing; after the last one the campaign is `completed` and the session goes to the dashboard. |
+| `accept` | Recorded. The agent is told to write the milestone's decisions and requirements back into the documents, plan and regression suite. When that turn ends, polpo runs the gate again if the turn changed the tree: the next milestone starts with its briefing only if it passes, and after the last one the campaign is `completed` and the session goes to the dashboard. If it fails, the acceptance is withdrawn (`write_back_failed` in the ledger), the failure goes to the agent, and the next pass asks for your verdict again. |
 | `reject`, with what is wrong | Recorded as rejected false success. The reason goes to the agent with the instruction to add a regression gate that fails on it. |
 | `redirect`, with text | The text goes to the agent. The milestone stays active. |
 | `stop` | The campaign ends. |
@@ -670,9 +670,35 @@ then.
 A verdict is tied to the tree it judged. If the tree changed before the
 answer (desk work, for example), the answer is refused with
 `409 decision_superseded` and the gate runs again on what is there now.
+While the agent is working or waiting on an approval the tree may be
+changing, so a verdict is refused then with `409 session_busy`.
 Verdicts are always yours: `POLPO_CAMPAIGN_AGENT_MAY` cannot list them.
 Accepting the last milestone ends the campaign: accepting is a human
 decision, so stopping still is.
+
+### The session's settings
+
+A campaign's session loads none of the Claude settings files (user,
+project or local: `--setting-sources` with none). Their `allow` rules are
+yours at the desk, and the CLI applies them before it asks polpo: with
+them, a campaign agent ran `git commit` without an approval reaching
+polpo, and the same rules allowed `git push` and `ssh` to servers. Without
+them, everything the session's permission mode does not allow comes to
+you as an approval. The session also gets only polpo's MCP server
+(`--strict-mcp-config`), and bypass mode is off. Whoever holds the
+session decides: a session the campaign hands back to the dashboard keeps
+running this way until it is taken over again.
+
+It never runs in `auto` either, which approves on its own most of what
+polpo would ask you about. A desk session in `auto` carries over as
+`default` (the conversation says so, and the ledger records
+`permission_mode_dropped`); `acceptEdits` and `plan` carry over as before.
+Choosing `auto` for it later is refused with `400 isolated_auto_mode`.
+
+The CLI adds a co-author line to the commits its agent makes. A
+campaign's commits are yours, judged by your verdicts, so its session
+runs with attribution off; `POLPO_CAMPAIGN_ATTRIBUTION=1` on the host
+keeps the CLI's default.
 
 ### Budgets
 

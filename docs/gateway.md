@@ -573,7 +573,7 @@ Changes the permission mode of a session the caller drives. It applies from the 
 → { ok: true, permissionMode }  // null for "default"
 ```
 
-Errors: 400 `permission_mode_required`, 403 `permission_mode_not_enabled`, 400 `permission_mode_not_allowed` (with `allowed`), 409 `takeover_required`, 409 `held_elsewhere` (you or a campaign drive it), 409 `session_busy` (working or waiting for an approval; change it once idle), 400 `permission_mode_unsupported`.
+Errors: 400 `permission_mode_required`, 403 `permission_mode_not_enabled`, 400 `permission_mode_not_allowed` (with `allowed`), 409 `takeover_required`, 409 `held_elsewhere` (you or a campaign drive it), 409 `session_busy` (working or waiting for an approval; change it once idle), 400 `permission_mode_unsupported`, 400 `isolated_auto_mode` (a campaign's session, or one it handed back that nobody has taken over since, never runs in `auto`).
 
 #### `POST /v1/instances/:id/approval`
 
@@ -849,7 +849,7 @@ Rules a caller meets:
 - **Attestation.** `relay.decidedBy` is `user` (you answered, the PA relays your words in `relay.userMessage`, required) or `agent` (the PA decided). `definition`, `approval` and `verdict` decisions are always yours: `403 agent_may_not_decide`. The host can let a PA decide `question`, `budget` and `resume` decisions with `POLPO_CAMPAIGN_AGENT_MAY`; polpo refuses to start if that lists anything else.
 - **First answer wins.** `409 decision_closed` carries what was decided, on which channel, by whom.
 - **No stale answers.** `409 decision_superseded` when the campaign moved on (the file changed again, the agent stopped waiting).
-- **Verdicts by tree.** A verdict is tied to the files its gate judged: if they changed since, `409 decision_superseded` (`reason: "tree_changed"`) and polpo gates them again.
+- **Verdicts by tree.** A verdict is tied to the files its gate judged: if they changed since, `409 decision_superseded` (`reason: "tree_changed"`) and polpo gates them again. While the agent is working or waiting on an approval, a verdict gets `409 session_busy`. After `accept`, a write-back that changed the tree is gated again; if it fails, the acceptance is withdrawn and a later pass raises a new verdict.
 - **Definitions by hash.** Approving a `definition` needs `hash` equal to `details.hash` of the version you showed (`409 hash_mismatch`).
 
 Every action is recorded in the ledger with channel `gateway:<client>` (from `X-Polpo-Client`). Rate limits: 60/min reading, 30/min acting, per token.
@@ -930,6 +930,7 @@ The full reference for the response shape, scoring heuristics, and privacy model
 | `POLPO_CAMPAIGN_AGENT_MAY` | empty | Decision kinds a PA may decide on its own: any of `question`, `budget`, `resume`. Anything else stops polpo from starting |
 | `POLPO_CAMPAIGN_TURNS_PER_MILESTONE` | 60 | Turns per milestone for a campaign file without its own budget; a value that is not a positive integer stops polpo from starting |
 | `POLPO_CAMPAIGN_SAME_FAILURE_LIMIT` | 4 | Identical gate failures in a row before the loop pauses, for a campaign file without its own budget |
+| `POLPO_CAMPAIGN_ATTRIBUTION` | off | `1` keeps the CLI's co-author line on the commits a campaign's agent makes; otherwise attribution is off in campaign sessions |
 | `POLPO_SESSION_STALE_MS` | 10 × 60 × 1000 | A Claude session with no transcript activity for this long counts as idle |
 
 ## File Layout (server-side)

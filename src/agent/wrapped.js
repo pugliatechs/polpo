@@ -46,6 +46,18 @@ function browserInstructions(sites) {
   ].join('\n');
 }
 
+/**
+ * Settings polpo adds to an isolated session (a campaign's). The CLI adds
+ * a co-author line to the agent's commits by default; a campaign's commits
+ * are yours, judged by your verdicts, so polpo turns it off unless
+ * POLPO_CAMPAIGN_ATTRIBUTION=1 keeps the CLI's default.
+ */
+function isolatedSettings(env) {
+  const out = {};
+  if ((env || {}).POLPO_CAMPAIGN_ATTRIBUTION !== '1') out.attribution = { commit: '', pr: '' };
+  return out;
+}
+
 class WrappedAgent {
   constructor(options = {}) {
     this.serverUrl = options.serverUrl || process.env.POLPO_SERVER || DEFAULT_SERVER;
@@ -78,6 +90,9 @@ class WrappedAgent {
     // the gateway opened with browser.sites has one; nothing else gets
     // --chrome.
     this.browser = options.browser || null;
+    // A session that must not load the operator's settings files (a
+    // campaign's): see _isolatedArgs().
+    this.isolateSettings = options.isolateSettings === true;
     // Ids of the browser tool calls whose results are still to come.
     this._browserToolUses = new Set();
 
@@ -246,11 +261,43 @@ class WrappedAgent {
     const args = ['--chrome', '--strict-mcp-config', '--permission-mode', this.claudePermissionMode || 'default'];
     if (Array.isArray(cli.allowedTools) && cli.allowedTools.length) args.push('--allowedTools', ...cli.allowedTools);
     if (Array.isArray(cli.disallowedTools) && cli.disallowedTools.length) args.push('--disallowedTools', ...cli.disallowedTools);
-    args.push('--settings', JSON.stringify({
+    args.push('--settings', JSON.stringify(Object.assign({
       permissions: { ask: Array.isArray(cli.askTools) ? cli.askTools : [], disableBypassPermissionsMode: 'disable' },
-    }));
+    }, this.isolateSettings ? isolatedSettings(process.env) : {})));
     args.push('--append-system-prompt', browserInstructions(this.browser.sites || []));
     return args;
+  }
+
+  /**
+   * CLI arguments of a session that loads none of the settings files
+   * (user, project, local). Their `allow` rules are the operator's at the
+   * desk, and the CLI applies them before it asks polpo, so a campaign
+   * would run `git push` or `ssh` to a server without anyone seeing it. With
+   * none loaded, everything the permission mode does not allow comes to
+   * polpo. --strict-mcp-config keeps the operator's MCP servers out as well;
+   * --settings, which still applies, turns bypass mode off and sets what
+   * isolatedSettings() adds. A browser session already has both flags.
+   */
+  _isolatedArgs() {
+    const args = ['--setting-sources', ''];
+    if (!this.browser) {
+      args.push('--strict-mcp-config');
+      args.push('--settings', JSON.stringify(Object.assign({
+        permissions: { disableBypassPermissionsMode: 'disable' },
+      }, isolatedSettings(process.env))));
+    }
+    return args;
+  }
+
+  /**
+   * Load the settings files or not, for the next process. Like a change of
+   * permission mode, it releases the running one.
+   */
+  setIsolateSettings(on) {
+    const next = on === true;
+    if (next === this.isolateSettings) return;
+    this.isolateSettings = next;
+    this.releaseProcess();
   }
 
   spawnClaude() {
@@ -268,7 +315,7 @@ class WrappedAgent {
       args.push('--model', this.model);
     }
 
-    if (this.permissionMode === 'bypass' && !this.browser) {
+    if (this.permissionMode === 'bypass' && !this.browser && !this.isolateSettings) {
       args.push('--dangerously-skip-permissions');
     } else {
       // Use the MCP permission server for interactive approval from the phone.
@@ -304,6 +351,7 @@ class WrappedAgent {
       } else if (this.claudePermissionMode) {
         args.push('--permission-mode', this.claudePermissionMode);
       }
+      if (this.isolateSettings) args.push(...this._isolatedArgs());
       args.push('--permission-prompt-tool', 'mcp__polpo__polpo_approve');
       args.push('--mcp-config', mcpConfigPath);
     }
@@ -810,4 +858,4 @@ async function runWrapped(options = {}) {
   return agent;
 }
 
-module.exports = { WrappedAgent, runWrapped, browserInstructions };
+module.exports = { WrappedAgent, runWrapped, browserInstructions, isolatedSettings };

@@ -750,7 +750,9 @@ class CampaignManager extends EventEmitter {
    * Take or start the campaign's session and hold it as campaign:<id>.
    * The desk permission mode carries over only if both the campaign and
    * whoever triggered this bind may have it: a gateway caller resuming a
-   * campaign started at the desk is still a gateway caller.
+   * campaign started at the desk is still a gateway caller. The desk's
+   * settings files never do: their allow rules would let the agent run
+   * commands polpo never sees (docs/campaigns.md, section 9).
    */
   async _bind(c, channel) {
     const heldBy = this._heldBy(c);
@@ -766,14 +768,17 @@ class CampaignManager extends EventEmitter {
       if (c.sessionId) {
         const live = (this.instanceManager.getAll() || []).find((i) => i && i.sessionId === c.sessionId);
         out = live
-          ? await ctl.takeover(live.id, { heldBy, inheritPermissionMode })
+          ? await ctl.takeover(live.id, { heldBy, inheritPermissionMode, isolateSettings: true })
           : await ctl.resume(c.sessionId, {
-            agentType: 'claude', cwd: c.cwd, heldBy, inheritPermissionMode, name: 'Campaign ' + c.id,
+            agentType: 'claude', cwd: c.cwd, heldBy, inheritPermissionMode, isolateSettings: true, name: 'Campaign ' + c.id,
           });
       } else {
-        out = await ctl.start({ agentType: 'claude', cwd: c.cwd, name: 'Campaign ' + c.id, heldBy });
+        out = await ctl.start({ agentType: 'claude', cwd: c.cwd, name: 'Campaign ' + c.id, heldBy, isolateSettings: true });
       }
       if (!out.ok) return out;
+      if (out.droppedMode) {
+        this._record(c, 'permission_mode_dropped', 'polpo', { mode: out.droppedMode, instanceId: out.instanceId });
+      }
       c.instanceId = out.instanceId;
       const inst = this.instanceManager.get(out.instanceId);
       if (inst && inst.sessionId) c.sessionId = inst.sessionId;
@@ -1248,7 +1253,7 @@ class CampaignManager extends EventEmitter {
     const p = c.progress;
     p.turns += 1;
     if (c.writeBack) {
-      await this._advance(c);
+      await this._confirmWriteBack(c);
       return;
     }
     if (turn.stopReason === 'refusal') {
@@ -1288,6 +1293,63 @@ class CampaignManager extends EventEmitter {
     }
     p.noChange = 0;
     await this._gateNow(c);
+  }
+
+  /** A session_busy failure while the campaign's agent is working or waiting, else null. */
+  _sessionBusy(c) {
+    const inst = c.instanceId ? this.instanceManager.get(c.instanceId) : null;
+    if (inst && (inst.status === 'busy' || inst.status === 'waiting')) {
+      return fail('session_busy', 'The agent is working right now. Answer once it is idle.', { status: inst.status });
+    }
+    return null;
+  }
+
+  /**
+   * After the write-back turn of an accepted milestone. The verdict was on
+   * the tree the gate passed; if the write-back changed it, the gate runs
+   * again, and the milestone advances only if it still passes. If it fails,
+   * the acceptance is withdrawn and the failure goes back to the agent: the
+   * next pass asks for your verdict again.
+   */
+  async _confirmWriteBack(c) {
+    const p = c.progress;
+    let git;
+    try {
+      git = await this._gitState(c.cwd);
+    } catch {
+      git = { commit: null, dirty: false, treeHash: null };
+    }
+    const inst = this._loopInstance(c);
+    if (!inst || !c.writeBack) {
+      this._save(c);
+      return;
+    }
+    if (git.commit === p.tree.commit && git.treeHash === p.tree.treeHash) {
+      await this._advance(c);
+      return;
+    }
+    const { m } = this._activeMilestoneOf(c);
+    const run = await this._startGate(c, m, 'polpo', inst).done;
+    // Could not run: the tree stays unconfirmed, and the next turn's end
+    // tries again.
+    if (!run) return;
+    p.workMs += run.durationMs || 0;
+    if (c.status !== 'active' || c.writeBack !== m.id) {
+      this._save(c);
+      return;
+    }
+    p.tree = { commit: run.commit, treeHash: run.treeHash };
+    if (run.passed) {
+      await this._advance(c);
+      return;
+    }
+    c.writeBack = null;
+    this._record(c, 'write_back_failed', 'polpo', { milestone: m.id, runId: run.runId, commit: run.commit });
+    this._sendLoopPrompt(c, [
+      'Your write-back broke the gate, so milestone ' + m.id + ' is not accepted yet.',
+      this._feedback(c, run),
+      'Once the gate passes again, the user is asked for the verdict again.',
+    ].join('\n'));
   }
 
   /** Run the active milestone's gate for the loop, and act on the result. */
@@ -1446,11 +1508,17 @@ class CampaignManager extends EventEmitter {
     if (c.status !== 'active') {
       return fail('not_active', 'The campaign is ' + c.status + '; resume it first.', { status: c.status });
     }
+    // A verdict is on the tree the gate passed: while the agent is working
+    // that tree may be changing under the check below.
+    const busy = this._sessionBusy(c);
+    if (busy) return busy;
     let git = null;
     try {
       git = await this._gitState(c.cwd);
     } catch { /* compared only when readable */ }
     if (d.status !== 'pending') return decisions.checkAnswer(d, how, this.agentMay); // answered meanwhile
+    const busyNow = this._sessionBusy(c);
+    if (busyNow) return busyNow;
     if (git && (git.commit !== d.details.commit || git.treeHash !== d.details.treeHash)) {
       this._supersede(c, d, 'tree_changed');
       this._save(c);
@@ -1468,6 +1536,8 @@ class CampaignManager extends EventEmitter {
     const { m, idx, count } = this._activeMilestoneOf(c);
     if (how.answer === 'accept') {
       c.writeBack = m.id;
+      // What the write-back is compared with: the tree you accepted.
+      if (p) p.tree = { commit: d.details.commit, treeHash: d.details.treeHash };
       const last = idx === count - 1;
       this._sendLoopPrompt(c, [
         'The user accepted milestone ' + m.id + '.',

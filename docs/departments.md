@@ -330,6 +330,10 @@ The browser work settled the mechanism (see
   know, is denied.
 - `disableBypassPermissionsMode` is set, and the mode is `default` or
   `plan`.
+- The session loads no settings files (`--setting-sources` with none), as
+  campaign sessions already do: the operator's `allow` rules are applied
+  before polpo is asked, and a campaign agent's `git commit` went through
+  them unseen.
 - The policy lives in the host's configuration, outside every department
   folder, and the agent cannot edit it.
 
@@ -494,7 +498,10 @@ skip the permission prompt tool; `permissions.ask` rules injected with
 `--settings` send them to it in every mode, and project settings do not
 override that; `--disallowedTools` does not stop a tool run as an item
 of `browser_batch`; `--strict-mcp-config` keeps Claude in Chrome and
-drops the user's MCP servers.
+drops the user's MCP servers. The operator's own `allow` rules
+(`Bash(git commit:*)` in `~/.claude/settings.json`) let a Bash call run
+without asking polpo; `--setting-sources` with none loads no settings
+file, the same call then comes to polpo, and `--settings` still applies.
 
 Not checked yet:
 
