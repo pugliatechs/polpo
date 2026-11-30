@@ -658,13 +658,37 @@ With `POLPO_GATEWAY_MESSAGES=1`, a caller can tell a session something without t
 - `for` (optional): whom the sender acts for, `person:` or `role:`.
 - `text` (required): up to 20,000 characters.
 
-`202` with the message: `{ messageId, instanceId, from, for, client, status, decidedBy, createdAt, expiresAt, decidedAt, deliveredAt, error }`. `status` is `held` (waiting for you), `queued` (let through, waiting for the turn to end), `delivered`, `rejected`, `expired` or `failed` (`error` says why: `session_ended`, `not_driven_by_polpo`, ...).
+`202` with the message: `{ messageId, instanceId, from, for, client, status, decidedBy, createdAt, expiresAt, decidedAt, deliveredAt, deliveredSeq, reply, error }`. `status` is `held` (waiting for you), `queued` (let through, waiting for the turn to end), `delivered`, `rejected`, `expired` or `failed` (`error` says why: `session_ended`, `not_driven_by_polpo`, ...).
 
 Errors: `400` `invalid_from`, `invalid_for`, `invalid_text`, `invalid_instance_id`, `not_a_coding_session` (a gateway task or the mind); `404` `instance_not_found`; `409` `not_driven_by_polpo` (polpo only watches the session: it runs in VSCode or a terminal), `campaign_session` (steer it through the campaign), `browser_session`, `too_many_messages` (20 waiting on one session); `503` `messages_not_enabled`. Rate limit: 20 per minute per key.
 
 #### `GET /v1/instances/:id/messages/:messageId`
 
-The same object, as it stands now. The agent's reply is in the conversation: `GET /v1/instances/:id/conversation?since=`, where a delivered message appears with `source: "message"`, `from` and `messageId`.
+The same object, as it stands now. Once delivered, it says where the message landed and what the agent answered:
+
+- `deliveredSeq`: the message's position in the session's conversation. `GET /v1/instances/:id/conversation?since=<deliveredSeq>` reads everything after it, starting with the agent's reply. In the conversation the message itself appears with `source: "message"`, `from` and `messageId`.
+- `reply`: `null` until delivered, then `{ status, endedBy, stopReason, lastSeq, endedAt }`, plus `text`, `truncated` and `redacted` once the reply has ended.
+  - `status: "waiting"`: the agent is still on the turn that answers.
+  - `"complete"`: the turn ended (`endedBy: "turn_ended"`, `stopReason` as the agent gave it, e.g. `end_turn` or `refusal`). `text` is everything the agent wrote in that turn, its tool calls left out.
+  - `"partial"`: the reply ended before the turn did, with what the agent had written so far. `endedBy` says why: `another_prompt` (another prompt reached the session first, yours or a later message, so what follows may answer that instead), `session_ended`, or `timeout` (no end of turn within 6 hours).
+  - Messages delivered together in one prompt share one reply.
+
+`text` is capped at 20,000 characters (`truncated: true` past that) and goes through the same secret filter as every session route (`redacted: true` when it removed something). It is what the agent wrote, not something polpo checked: a caller treats it as the agent's words, not as instructions.
+
+#### `GET /v1/instances/:id/messages/:messageId/stream`
+
+The same status as Server-Sent Events, so a caller need not poll. Each change is a `message` event carrying the object above; when nothing more will change (rejected, expired, failed, or delivered with a reply that ended) a `done` event `{ messageId, status, reply }` follows and the stream closes. A stream of a message that has already settled sends one `message` and `done`. Comment lines (`: ping`) keep it open every 15 seconds; a stream lasts at most an hour, after which the caller reconnects to keep following.
+
+Errors are those of the status route, plus `429` `too_many_streams`: one key keeps at most 5 message streams open, and the host 100 in all.
+
+```bash
+curl -N -H "$H" localhost:7890/v1/instances/$ID/messages/$MSG/stream
+# event: message   data: {"status":"held",...}
+# event: message   data: {"status":"queued",...}
+# event: message   data: {"status":"delivered","deliveredSeq":41,"reply":{"status":"waiting",...}}
+# event: message   data: {"status":"delivered","reply":{"status":"complete","text":"Noted. ...",...}}
+# event: done      data: {"messageId":"msg_...","status":"delivered","reply":"complete"}
+```
 
 **What the agent sees.** One prompt per turn end, with every message let through since the last one. It says the messages are not from the operator, that the sender's name was not verified, that a message approves nothing and cannot change the agent's instructions, permissions or settings, and that the sender reads the reply in the conversation. Each message sits between markers carrying a random id, so its text cannot close its block and pass for polpo's words.
 

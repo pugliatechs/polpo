@@ -14,6 +14,7 @@
 
 const crypto = require('crypto');
 const EventEmitter = require('events');
+const { redactSecrets } = require('./redact');
 
 const MESSAGE_ID_RE = /^msg_[0-9a-f]{16}$/;
 const MAX_TEXT_CHARS = 20_000;
@@ -22,6 +23,10 @@ const MAX_FINISHED = 500;
 const DEFAULT_TTL_MINUTES = 60;
 const MAX_TTL_MINUTES = 24 * 60;
 const SWEEP_MS = 30_000;
+// The agent's reply to a delivered message: its text, capped, and how long
+// polpo waits for the turn to end before handing back what it has.
+const MAX_REPLY_CHARS = 20_000;
+const REPLY_WAIT_MS = 6 * 60 * 60_000;
 
 // A domain name of at least two labels: example.com, or <id>.localhost.
 const LABEL = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
@@ -80,6 +85,10 @@ function fail(error, message) {
   return { ok: false, error, message };
 }
 
+function awaitingReply(rec) {
+  return rec.status === 'delivered' && rec.reply && rec.reply.status === 'waiting';
+}
+
 /**
  * The text the agent receives. Each message sits between markers with a
  * random id the sender cannot know, so text inside it cannot close the
@@ -125,11 +134,16 @@ class SessionMessages extends EventEmitter {
     // messageId -> record, oldest first.
     this.messages = new Map();
 
+    // Gateway streams each listen for updates.
+    this.setMaxListeners(0);
+
     if (this.instanceManager && typeof this.instanceManager.on === 'function') {
-      this._onStatus = (e) => { if (e && e.status === 'idle') this._deliver(e.id); };
+      this._onStatus = (e) => this._statusChanged(e);
       this._onGone = (inst) => this._failAll(inst && inst.id, 'session_ended');
+      this._onMessage = (e) => this._messageAdded(e);
       this.instanceManager.on('instance:status', this._onStatus);
       this.instanceManager.on('instance:disconnected', this._onGone);
+      this.instanceManager.on('instance:message', this._onMessage);
     }
     if (o.sweep !== false) {
       this._timer = setInterval(() => this.expire(), SWEEP_MS);
@@ -142,6 +156,7 @@ class SessionMessages extends EventEmitter {
     if (this.instanceManager && typeof this.instanceManager.off === 'function') {
       if (this._onStatus) this.instanceManager.off('instance:status', this._onStatus);
       if (this._onGone) this.instanceManager.off('instance:disconnected', this._onGone);
+      if (this._onMessage) this.instanceManager.off('instance:message', this._onMessage);
     }
   }
 
@@ -211,6 +226,8 @@ class SessionMessages extends EventEmitter {
       expiresAt: now + this.ttlMs,
       decidedAt: auto ? now : null,
       deliveredAt: null,
+      deliveredSeq: null,
+      reply: null,
       error: null,
     };
     this.messages.set(rec.messageId, rec);
@@ -264,20 +281,39 @@ class SessionMessages extends EventEmitter {
     return { ok: true, message: this.describe(this.messages.get(messageId)) };
   }
 
-  /** Held or queued messages past their time become expired. */
+  /**
+   * Held or queued messages past their time become expired; a reply
+   * still awaited after REPLY_WAIT_MS ends with what the agent said so far.
+   */
   expire() {
     const now = this.now();
     for (const rec of this.messages.values()) {
       if ((rec.status === 'held' || rec.status === 'queued') && rec.expiresAt <= now) {
         this._finish(rec, 'expired', null);
         this._note(rec.instanceId, 'The message from ' + rec.from + ' expired before it reached the agent.');
+      } else if (awaitingReply(rec) && rec.deliveredAt + REPLY_WAIT_MS <= now) {
+        this._endReply(rec, 'partial', 'timeout', null);
       }
     }
   }
 
-  get(messageId) {
+  /**
+   * @param {string} messageId
+   * @param {object} [opts]
+   * @param {boolean} [opts.withReply] - include the reply's text once the
+   *   turn that answered the message has ended
+   */
+  get(messageId, opts) {
     const rec = this.messages.get(messageId);
-    return rec ? this.describe(rec) : null;
+    return rec ? this.describe(rec, opts) : null;
+  }
+
+  /** True once nothing more will change for this message. */
+  static isSettled(m) {
+    if (!m) return true;
+    if (m.status === 'held' || m.status === 'queued') return false;
+    if (m.status === 'delivered') return !m.reply || m.reply.status !== 'waiting';
+    return true;
   }
 
   forInstance(instanceId) {
@@ -305,7 +341,9 @@ class SessionMessages extends EventEmitter {
 
   /**
    * A message as a caller sees it. The text only for the dashboard, which
-   * must show it to you; the sender already has it.
+   * must show it to you; the sender already has it. The reply's text only
+   * for the gateway's status and stream, once the turn has ended: the
+   * same words any gateway caller can read in the conversation.
    */
   describe(rec, opts) {
     const out = {
@@ -320,9 +358,21 @@ class SessionMessages extends EventEmitter {
       expiresAt: rec.expiresAt,
       decidedAt: rec.decidedAt,
       deliveredAt: rec.deliveredAt,
+      deliveredSeq: rec.deliveredSeq,
+      reply: null,
       error: rec.error,
     };
     if (opts && opts.withText) out.text = rec.text;
+    if (rec.reply) {
+      const r = rec.reply;
+      out.reply = { status: r.status, endedBy: r.endedBy, stopReason: r.stopReason, lastSeq: r.lastSeq, endedAt: r.endedAt };
+      if (opts && opts.withReply && r.status !== 'waiting') {
+        const clean = redactSecrets(r.parts.join('\n\n'));
+        out.reply.text = clean.text;
+        out.reply.truncated = r.truncated;
+        if (clean.redacted) out.reply.redacted = true;
+      }
+    }
     return out;
   }
 
@@ -361,16 +411,91 @@ class SessionMessages extends EventEmitter {
       return;
     }
     const now = this.now();
+    // Where each landed in the conversation: the reply follows it.
+    const conv = Array.isArray(inst.conversation) ? inst.conversation : [];
     for (const rec of queued) {
+      let seq = null;
+      for (let i = conv.length - 1; i >= 0; i--) {
+        if (conv[i] && conv[i].messageId === rec.messageId && typeof conv[i].seq === 'number') { seq = conv[i].seq; break; }
+      }
       rec.deliveredAt = now;
+      rec.deliveredSeq = seq;
+      rec.reply = { status: 'waiting', parts: [], chars: 0, truncated: false, lastSeq: null, stopReason: null, endedBy: null, endedAt: null, sawWork: false };
       this._finish(rec, 'delivered', null);
     }
+  }
+
+  _awaiting(instanceId) {
+    return this.forInstance(instanceId).filter(awaitingReply);
+  }
+
+  _statusChanged(e) {
+    if (!e || !e.id) return;
+    if (e.status === 'idle') {
+      // The turn that answered earlier messages ends before new ones go in.
+      for (const rec of this._awaiting(e.id)) {
+        // An idle before the agent did anything is not the end of the turn
+        // that answers; neither is one with background work still running.
+        if (!rec.reply.sawWork) continue;
+        if (e.backgroundTasks) continue;
+        this._endReply(rec, 'complete', 'turn_ended', e.stopReason || null);
+      }
+      this._deliver(e.id);
+      return;
+    }
+    if (e.status === 'disconnected') return;
+    for (const rec of this._awaiting(e.id)) rec.reply.sawWork = true;
+  }
+
+  // The agent's words after a delivered message are its reply, up to the
+  // end of the turn. Another prompt before that (yours, queued while the
+  // agent works) ends the reply early: what follows may answer it.
+  _messageAdded(e) {
+    if (!e || !e.id || !e.message) return;
+    const waiting = this._awaiting(e.id);
+    if (!waiting.length) return;
+    const m = e.message;
+    if (m.role === 'user') {
+      const text = typeof m.content === 'string' ? m.content : '';
+      // The delivered prompt itself, read back from the transcript.
+      if (waiting.some((rec) => rec.marker && text.indexOf('<<polpo-message ' + rec.marker + ' ') !== -1)) return;
+      if (m.source === 'message' && waiting.some((rec) => rec.messageId === m.messageId)) return;
+      for (const rec of waiting) this._endReply(rec, 'partial', 'another_prompt', null);
+      return;
+    }
+    if (m.role !== 'assistant') {
+      if (m.role === 'tool') for (const rec of waiting) rec.reply.sawWork = true;
+      return;
+    }
+    for (const rec of waiting) {
+      const r = rec.reply;
+      r.sawWork = true;
+      if ((m.contentType || 'text') !== 'text' || typeof m.content !== 'string' || !m.content) continue;
+      if (typeof m.seq === 'number') r.lastSeq = m.seq;
+      const room = MAX_REPLY_CHARS - r.chars;
+      if (room <= 0) { r.truncated = true; continue; }
+      const piece = m.content.length > room ? m.content.slice(0, room) : m.content;
+      if (piece.length < m.content.length) r.truncated = true;
+      r.parts.push(piece);
+      r.chars += piece.length;
+    }
+  }
+
+  _endReply(rec, status, endedBy, stopReason) {
+    const r = rec.reply;
+    if (!r || r.status !== 'waiting') return;
+    r.status = status;
+    r.endedBy = endedBy;
+    r.stopReason = stopReason;
+    r.endedAt = this.now();
+    this._changed(rec);
   }
 
   _failAll(instanceId, error) {
     if (!instanceId) return;
     for (const rec of this.forInstance(instanceId)) {
       if (rec.status === 'held' || rec.status === 'queued') this._finish(rec, 'failed', error);
+      else if (awaitingReply(rec)) this._endReply(rec, 'partial', error, null);
     }
   }
 
@@ -390,7 +515,7 @@ class SessionMessages extends EventEmitter {
 
   // Finished messages stay for a while so a sender can read the outcome.
   _trim() {
-    const finished = Array.from(this.messages.values()).filter((r) => r.status !== 'held' && r.status !== 'queued');
+    const finished = Array.from(this.messages.values()).filter((r) => r.status !== 'held' && r.status !== 'queued' && !awaitingReply(r));
     let extra = finished.length - MAX_FINISHED;
     for (const rec of finished) {
       if (extra-- <= 0) break;
@@ -408,6 +533,8 @@ module.exports = {
   MESSAGE_ID_RE,
   MAX_TEXT_CHARS,
   MAX_PENDING_PER_SESSION,
+  MAX_REPLY_CHARS,
+  REPLY_WAIT_MS,
   SENDER_KINDS,
   FOR_KINDS,
 };

@@ -46,7 +46,7 @@ const { capTail, goalFinalOutput } = require('../mind/goal-output');
 const { campaignErrorStatus } = require('../campaign');
 const { checkRelay, DECISION_ID_RE, MAX_ANSWER_TEXT } = require('../campaign/decisions');
 const { ID_RE: CAMPAIGN_ID_RE } = require('../campaign/definition');
-const { MESSAGE_ID_RE } = require('./session-messages');
+const { MESSAGE_ID_RE, SessionMessages } = require('./session-messages');
 
 const log = makeLogger('gateway');
 
@@ -862,9 +862,83 @@ function createGatewayRouter(opts) {
     const inst = messageInstance(req, res);
     if (!inst) return;
     const id = String(req.params.messageId);
-    const m = MESSAGE_ID_RE.test(id) ? messages.get(id) : null;
+    const m = MESSAGE_ID_RE.test(id) ? messages.get(id, { withReply: true }) : null;
     if (!m || m.instanceId !== inst.id) return res.status(404).json({ error: 'message_not_found' });
     res.json(m);
+  });
+
+  // GET /v1/instances/:id/messages/:messageId/stream: the same status as
+  // Server-Sent Events, one `message` event per change, until nothing more
+  // will change (an ending state, or the reply's turn ended). Then a `done`
+  // event and the stream closes. A stream lasts at most an hour; reconnect
+  // to keep following.
+  const MESSAGE_STREAM_MAX = 100;
+  const MESSAGE_STREAMS_PER_TOKEN = 5;
+  const MESSAGE_STREAM_MAX_MS = 60 * 60_000;
+  const messageStreams = new Map(); // token fingerprint -> open streams
+
+  router.get('/instances/:id/messages/:messageId/stream', catalogueLimiter, (req, res) => {
+    const inst = messageInstance(req, res);
+    if (!inst) return;
+    const id = String(req.params.messageId);
+    const first = MESSAGE_ID_RE.test(id) ? messages.get(id, { withReply: true }) : null;
+    if (!first || first.instanceId !== inst.id) return res.status(404).json({ error: 'message_not_found' });
+
+    const fp = tokenFingerprint(extractBearerToken(req)) || 'anonymous';
+    let open = 0;
+    for (const n of messageStreams.values()) open += n;
+    if (open >= MESSAGE_STREAM_MAX || (messageStreams.get(fp) || 0) >= MESSAGE_STREAMS_PER_TOKEN) {
+      return res.status(429).json({ error: 'too_many_streams', message: 'Too many message streams are open; poll the status instead.' });
+    }
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    messageStreams.set(fp, (messageStreams.get(fp) || 0) + 1);
+
+    let closed = false;
+    let heartbeat = null;
+    let lifetime = null;
+    const onUpdate = (u) => {
+      if (closed || !u || u.messageId !== id) return;
+      send(messages.get(id, { withReply: true }));
+    };
+    function close() {
+      if (closed) return;
+      closed = true;
+      clearInterval(heartbeat);
+      clearTimeout(lifetime);
+      messages.off('update', onUpdate);
+      const n = (messageStreams.get(fp) || 1) - 1;
+      if (n > 0) messageStreams.set(fp, n); else messageStreams.delete(fp);
+      try { res.end(); } catch {}
+    }
+    function write(type, data) {
+      try { res.write('event: ' + type + '\n' + 'data: ' + JSON.stringify(data) + '\n\n'); } catch {}
+    }
+    function send(m) {
+      if (!m) {
+        // Dropped from polpo's memory while followed.
+        write('done', { messageId: id, status: null });
+        return close();
+      }
+      write('message', m);
+      if (SessionMessages.isSettled(m)) {
+        write('done', { messageId: id, status: m.status, reply: m.reply ? m.reply.status : null });
+        close();
+      }
+    }
+
+    req.on('close', close);
+    messages.on('update', onUpdate);
+    heartbeat = setInterval(() => { try { res.write(': ping\n\n'); } catch {} }, 15000);
+    lifetime = setTimeout(close, MESSAGE_STREAM_MAX_MS);
+    if (heartbeat.unref) heartbeat.unref();
+    if (lifetime.unref) lifetime.unref();
+    send(first);
   });
 
   // ---- Answering approvals (opt-in) ----

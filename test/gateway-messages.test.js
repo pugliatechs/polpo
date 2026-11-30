@@ -133,6 +133,143 @@ describe('Gateway /v1/instances/:id/messages', () => {
   });
 });
 
+/** Read a Server-Sent Events stream until it closes, or until `until` says stop. */
+async function readStream(h, path, onEvent, headers) {
+  const ctl = new AbortController();
+  const r = await fetch(h.url + path, { headers: headers === undefined ? AUTH : headers, signal: ctl.signal });
+  if (r.headers.get('content-type') !== 'text/event-stream') {
+    let body = null;
+    try { body = await r.json(); } catch {}
+    return { status: r.status, body, events: [] };
+  }
+  const events = [];
+  const decoder = new TextDecoder();
+  let buf = '';
+  try {
+    for await (const chunk of r.body) {
+      buf += decoder.decode(chunk, { stream: true });
+      let i;
+      while ((i = buf.indexOf('\n\n')) !== -1) {
+        const block = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        const type = /^event: (.*)$/m.exec(block);
+        const data = /^data: (.*)$/m.exec(block);
+        if (!type) continue;
+        const ev = { type: type[1], data: data ? JSON.parse(data[1]) : null };
+        events.push(ev);
+        if (onEvent) onEvent(ev, events);
+      }
+    }
+  } catch (err) {
+    if (err.name !== 'AbortError') throw err;
+  }
+  return { status: r.status, events, abort: () => ctl.abort() };
+}
+
+describe('Gateway: the reply to a message', () => {
+  let im, sm, h, sent;
+
+  beforeEach(async () => {
+    im = new InstanceManager();
+    sm = new SessionMessages({ instanceManager: im, sessionController: new SessionController({ instanceManager: im }), sweep: false });
+    im.register({ id: 'desk-1', name: 'Desk', cwd: '/home/u/app' });
+    im.register({ id: 'desk-2', name: 'Other', cwd: '/home/u/app' });
+    sent = [];
+    im.setAgentSocket('desk-1', { readyState: 1, send: (raw) => sent.push(JSON.parse(raw)) });
+    im.updateStatus('desk-1', 'idle');
+    h = await start(im, sm);
+  });
+
+  afterEach(async () => {
+    sm.stop();
+    if (h.server.closeAllConnections) h.server.closeAllConnections();
+    await new Promise((r) => h.server.close(r));
+  });
+
+  const answer = (text) => {
+    im.updateStatus('desk-1', 'busy');
+    im.addMessage('desk-1', { role: 'assistant', content: text, contentType: 'text' });
+    im.updateStatus('desk-1', 'idle', { stopReason: 'end_turn' });
+  };
+
+  it('the status says where the message landed and, once the turn ends, what the agent said', async () => {
+    const out = await call(h, 'POST', '/v1/instances/desk-1/messages', { from: SENDER, text: 'deploy finished' });
+    assert.equal(out.body.reply, null);
+    assert.equal(out.body.deliveredSeq, null);
+    sm.decide(out.body.messageId, 'accept', 'dashboard');
+    const path = '/v1/instances/desk-1/messages/' + out.body.messageId;
+    const waiting = (await call(h, 'GET', path)).body;
+    assert.equal(waiting.reply.status, 'waiting');
+    assert.equal(typeof waiting.deliveredSeq, 'number');
+    assert.equal(waiting.reply.text, undefined);
+
+    answer('Noted, thanks.');
+    const done = (await call(h, 'GET', path)).body;
+    assert.equal(done.reply.status, 'complete');
+    assert.equal(done.reply.text, 'Noted, thanks.');
+    // The conversation from deliveredSeq on starts with the reply.
+    const conv = await call(h, 'GET', '/v1/instances/desk-1/conversation?since=' + done.deliveredSeq);
+    assert.equal(conv.body.messages.find((m) => m.role === 'assistant').content, 'Noted, thanks.');
+  });
+
+  it('streams every change, then the reply, then closes', async () => {
+    const out = await call(h, 'POST', '/v1/instances/desk-1/messages', { from: SENDER, text: 'deploy finished' });
+    const path = '/v1/instances/desk-1/messages/' + out.body.messageId + '/stream';
+    let step = 0;
+    const res = await readStream(h, path, (ev) => {
+      if (ev.type !== 'message') return;
+      if (step === 0 && ev.data.status === 'held') { step = 1; sm.decide(out.body.messageId, 'accept', 'dashboard'); }
+      else if (step === 1 && ev.data.status === 'delivered') { step = 2; answer('On it.'); }
+    });
+    assert.equal(res.status, 200);
+    const statuses = res.events.filter((e) => e.type === 'message').map((e) => e.data.status + ':' + (e.data.reply ? e.data.reply.status : '-'));
+    assert.deepEqual(statuses, ['held:-', 'queued:-', 'delivered:waiting', 'delivered:complete']);
+    const last = res.events[res.events.length - 1];
+    assert.equal(last.type, 'done');
+    assert.equal(last.data.reply, 'complete');
+    assert.equal(res.events[res.events.length - 2].data.reply.text, 'On it.');
+    assert.equal(sm.listenerCount('update'), 0, 'the stream let go of its listener');
+  });
+
+  it('a settled message streams once and closes', async () => {
+    const out = await call(h, 'POST', '/v1/instances/desk-1/messages', { from: SENDER, text: 'x' });
+    sm.decide(out.body.messageId, 'reject', 'dashboard');
+    const res = await readStream(h, '/v1/instances/desk-1/messages/' + out.body.messageId + '/stream');
+    assert.deepEqual(res.events.map((e) => e.type), ['message', 'done']);
+    assert.equal(res.events[0].data.status, 'rejected');
+  });
+
+  it('the stream needs the key, the right session and a real id', async () => {
+    const out = await call(h, 'POST', '/v1/instances/desk-1/messages', { from: SENDER, text: 'x' });
+    const id = out.body.messageId;
+    assert.equal((await readStream(h, '/v1/instances/desk-1/messages/' + id + '/stream', null, {})).status, 401);
+    assert.equal((await readStream(h, '/v1/instances/desk-2/messages/' + id + '/stream')).status, 404);
+    assert.equal((await readStream(h, '/v1/instances/desk-1/messages/msg_0000000000000000/stream')).status, 404);
+    assert.equal((await readStream(h, '/v1/instances/desk-1/messages/nope/stream')).status, 404);
+  });
+
+  it('caps the streams one key keeps open', async () => {
+    const out = await call(h, 'POST', '/v1/instances/desk-1/messages', { from: SENDER, text: 'x' });
+    const path = '/v1/instances/desk-1/messages/' + out.body.messageId + '/stream';
+    const open = [];
+    for (let i = 0; i < 5; i++) {
+      const ctl = new AbortController();
+      const r = await fetch(h.url + path, { headers: AUTH, signal: ctl.signal });
+      assert.equal(r.status, 200);
+      open.push({ ctl, r });
+    }
+    const sixth = await readStream(h, path);
+    assert.equal(sixth.status, 429);
+    assert.equal(sixth.body.error, 'too_many_streams');
+    for (const o of open) o.ctl.abort();
+    // Closing frees the slots.
+    for (let i = 0; i < 50 && sm.listenerCount('update') > 0; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(sm.listenerCount('update'), 0);
+    sm.decide(out.body.messageId, 'reject', 'dashboard');
+    assert.equal((await readStream(h, path)).status, 200);
+  });
+});
+
 describe('Gateway messages, off', () => {
   it('503 unless the host turns them on', async () => {
     const im = new InstanceManager();

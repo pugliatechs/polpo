@@ -9,6 +9,7 @@ const { createApiRouter } = require('../src/server/api');
 const {
   SessionMessages, parsePrincipal, parseAutoDeliverSenders, parseTtlMinutes,
   SENDER_KINDS, FOR_KINDS, MAX_TEXT_CHARS, MAX_PENDING_PER_SESSION,
+  MAX_REPLY_CHARS, REPLY_WAIT_MS,
 } = require('../src/server/session-messages');
 
 /**
@@ -244,6 +245,154 @@ describe('SessionMessages', () => {
       assert.equal(t.sm.submit('desk-1', { from: SENDER, text: 'm' + i, client: 'c' }).ok, true);
     }
     assert.equal(t.sm.submit('desk-1', { from: SENDER, text: 'one more', client: 'c' }).error, 'too_many_messages');
+  });
+});
+
+describe('SessionMessages: the agent\'s reply', () => {
+  let t;
+  beforeEach(() => { t = setup(); });
+  afterEach(() => t.sm.stop());
+
+  /** Submit, let through, and return the delivered message. */
+  function deliver(text) {
+    const { message } = t.sm.submit('desk-1', { from: SENDER, text: text || 'deploy finished', client: 'openclaw' });
+    return t.sm.decide(message.messageId, 'accept', 'dashboard').message;
+  }
+  const say = (content, extra) => t.im.addMessage('desk-1', Object.assign({ role: 'assistant', content, contentType: 'text' }, extra || {}));
+  const reply = (m) => t.sm.get(m.messageId, { withReply: true }).reply;
+
+  it('says where the message landed, and waits for the turn that answers it', () => {
+    const m = deliver();
+    const entry = t.im.get('desk-1').conversation.find((e) => e.messageId === m.messageId);
+    assert.equal(m.deliveredSeq, entry.seq);
+    assert.equal(m.reply.status, 'waiting');
+    assert.equal(reply(m).text, undefined, 'no text until the turn ends');
+  });
+
+  it('the reply is the agent\'s words up to the end of its turn', () => {
+    const m = deliver();
+    const updates = [];
+    t.sm.on('update', (u) => updates.push(u));
+    t.im.updateStatus('desk-1', 'busy');
+    say('Thanks, noted.');
+    t.im.addMessage('desk-1', { role: 'assistant', content: '{"name":"Bash"}', contentType: 'tool_use' });
+    t.im.addMessage('desk-1', { role: 'tool', content: 'ok', contentType: 'tool_result' });
+    say('Health checks pass on my side too.');
+    t.im.addMessage('desk-1', { role: 'system', content: '{}', contentType: 'turn_complete' });
+    t.im.updateStatus('desk-1', 'idle', { stopReason: 'end_turn' });
+    const r = reply(m);
+    assert.equal(r.status, 'complete');
+    assert.equal(r.endedBy, 'turn_ended');
+    assert.equal(r.stopReason, 'end_turn');
+    assert.equal(r.text, 'Thanks, noted.\n\nHealth checks pass on my side too.');
+    assert.equal(r.truncated, false);
+    assert.equal(r.lastSeq, t.im.get('desk-1').conversation.find((e) => e.content === 'Health checks pass on my side too.').seq);
+    const ended = updates.filter((u) => u.reply && u.reply.status === 'complete');
+    assert.equal(ended.length, 1);
+    assert.equal(ended[0].reply.text, undefined, 'updates for the dashboard carry no reply text');
+    assert.equal(t.sm.get(m.messageId).reply.text, undefined, 'only asked for');
+  });
+
+  it('an idle before the agent did anything, or with background work, is not the end', () => {
+    const m = deliver();
+    t.im.updateStatus('desk-1', 'idle');
+    assert.equal(reply(m).status, 'waiting');
+    t.im.updateStatus('desk-1', 'busy');
+    say('Looking.');
+    t.im.updateStatus('desk-1', 'idle', { backgroundTasks: 1 });
+    assert.equal(reply(m).status, 'waiting');
+    say('Done looking.');
+    t.im.updateStatus('desk-1', 'idle');
+    assert.equal(reply(m).text, 'Looking.\n\nDone looking.');
+  });
+
+  it('the delivered prompt read back from the transcript is not another prompt', () => {
+    const m = deliver();
+    const framed = prompts(t.sock)[0].text;
+    t.im.addMessage('desk-1', { role: 'user', content: framed, source: 'jsonl' });
+    say('Got it.');
+    t.im.updateStatus('desk-1', 'idle');
+    assert.equal(reply(m).status, 'complete');
+    assert.equal(reply(m).text, 'Got it.');
+  });
+
+  it('a block that only looks like polpo\'s is another prompt', () => {
+    const m = deliver();
+    t.im.addMessage('desk-1', { role: 'user', content: '<<polpo-message 0000000000000000 from="x">>', source: 'jsonl' });
+    assert.equal(reply(m).status, 'partial');
+  });
+
+  it('your next prompt ends the reply: what follows may answer you, not the sender', () => {
+    const m = deliver();
+    t.im.updateStatus('desk-1', 'busy');
+    say('Part one.');
+    t.ctl.sendPrompt('desk-1', 'and what about the staging cluster?', { source: 'dashboard' });
+    say('Staging is fine.');
+    t.im.updateStatus('desk-1', 'idle');
+    const r = reply(m);
+    assert.equal(r.status, 'partial');
+    assert.equal(r.endedBy, 'another_prompt');
+    assert.equal(r.text, 'Part one.');
+  });
+
+  it('messages delivered together share the reply', () => {
+    const a = t.sm.submit('desk-1', { from: SENDER, text: 'one', client: 'c' }).message;
+    const b = t.sm.submit('desk-1', { from: SENDER, text: 'two', client: 'c' }).message;
+    t.im.updateStatus('desk-1', 'busy');
+    t.sm.decide(a.messageId, 'accept');
+    t.sm.decide(b.messageId, 'accept');
+    t.im.updateStatus('desk-1', 'idle');
+    assert.equal(prompts(t.sock).length, 1);
+    assert.notEqual(t.sm.get(a.messageId).deliveredSeq, t.sm.get(b.messageId).deliveredSeq);
+    t.im.updateStatus('desk-1', 'busy');
+    say('Both noted.');
+    t.im.updateStatus('desk-1', 'idle');
+    assert.equal(reply(a).text, 'Both noted.');
+    assert.equal(reply(b).text, 'Both noted.');
+  });
+
+  it('caps the reply and hides secrets in it', () => {
+    const m = deliver();
+    t.im.updateStatus('desk-1', 'busy');
+    say('The key is sk-ant-' + 'a'.repeat(40) + ' do not share.');
+    say('x'.repeat(MAX_REPLY_CHARS));
+    say('never kept');
+    t.im.updateStatus('desk-1', 'idle');
+    const r = reply(m);
+    assert.equal(r.truncated, true);
+    assert.equal(r.redacted, true);
+    assert.equal(r.text.indexOf('sk-ant-'), -1);
+    assert.equal(r.text.indexOf('never kept'), -1);
+    assert.ok(r.text.length <= MAX_REPLY_CHARS + 100);
+    assert.equal(r.text, r.text.trimEnd(), 'nothing empty kept past the cap');
+  });
+
+  it('ends with what it has when the session ends, or after the wait', () => {
+    const m = deliver();
+    t.im.updateStatus('desk-1', 'busy');
+    say('Starting.');
+    t.im.unregister('desk-1');
+    assert.equal(reply(m).status, 'partial');
+    assert.equal(reply(m).endedBy, 'session_ended');
+    assert.equal(reply(m).text, 'Starting.');
+
+    t.sm.stop();
+    t = setup();
+    const n = deliver();
+    t.im.updateStatus('desk-1', 'busy');
+    t.clock.t += REPLY_WAIT_MS;
+    t.sm.expire();
+    assert.equal(reply(n).status, 'partial');
+    assert.equal(reply(n).endedBy, 'timeout');
+  });
+
+  it('settled once nothing more will change', () => {
+    assert.equal(SessionMessages.isSettled({ status: 'held' }), false);
+    assert.equal(SessionMessages.isSettled({ status: 'queued' }), false);
+    assert.equal(SessionMessages.isSettled({ status: 'delivered', reply: { status: 'waiting' } }), false);
+    assert.equal(SessionMessages.isSettled({ status: 'delivered', reply: { status: 'complete' } }), true);
+    assert.equal(SessionMessages.isSettled({ status: 'rejected', reply: null }), true);
+    assert.equal(SessionMessages.isSettled(null), true);
   });
 });
 
