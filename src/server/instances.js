@@ -18,6 +18,25 @@ function isInternalInstance(inst) {
   return !!(inst && inst.source && INTERNAL_SOURCES.has(inst.source));
 }
 
+// Longest first prompt kept on an instance; the listings cap it further.
+const MAX_FIRST_PROMPT_CHARS = 500;
+
+/**
+ * The text of a prompt the session's driver gave, or null. A session polpo
+ * starts has no transcript to take its first prompt from, so it is the
+ * first one it receives. Messages from other agents are not the driver's
+ * prompt, nor is polpo's framing of them read back from the transcript.
+ */
+function firstPromptOf(m) {
+  if (!m || m.role !== 'user' || typeof m.content !== 'string') return null;
+  if (m.contentType && m.contentType !== 'text') return null;
+  if (m.source === 'message') return null;
+  if (m.content.indexOf('<<polpo-message ') !== -1) return null;
+  const text = m.content.trim();
+  if (!text) return null;
+  return text.length > MAX_FIRST_PROMPT_CHARS ? text.slice(0, MAX_FIRST_PROMPT_CHARS) : text;
+}
+
 class InstanceManager extends EventEmitter {
   constructor() {
     super();
@@ -159,6 +178,10 @@ class InstanceManager extends EventEmitter {
       };
       instance.conversation.push(stamped);
       instance.lastActivity = Date.now();
+      if (!instance.firstPrompt) {
+        const first = firstPromptOf(stamped);
+        if (first) instance.firstPrompt = first;
+      }
       // Keep only last 200 messages per instance to manage memory
       if (instance.conversation.length > 200) {
         instance.conversation = instance.conversation.slice(-200);

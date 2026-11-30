@@ -1357,7 +1357,7 @@ function createApiRouter(instanceManager, getAuthState, pushManager, outboxManag
     const sessions = allInstances.map(function (inst) {
       return {
         id: inst.id,
-        name: inst.firstPrompt ? inst.firstPrompt.slice(0, 60) : inst.name,
+        name: inst.title || (inst.firstPrompt ? inst.firstPrompt.slice(0, 60) : inst.name),
         project: inst.project,
         status: inst.status,
         agentType: inst.agentType,

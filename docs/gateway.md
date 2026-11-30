@@ -464,14 +464,14 @@ Reading is always available. Driving a session (taking it over and sending it pr
       permissionMode,       // Claude's mode while polpo drives it ("auto", ...) or null
       pendingApproval,      // null, or { toolUseId, approvalType, tool, description,
                             //   command, questions, input }; input capped at 2000 chars
-      firstPrompt,          // truncated to 200 chars
+      firstPrompt,          // truncated to 200 chars, secrets filtered; null until it has one
       lastActivity,
       lastSeq               // seq of the newest message polpo holds
     }]
   }
 ```
 
-Sorted by `lastActivity`, newest first. `origin: "discovered"` is a session polpo found running outside itself (VSCode, a terminal).
+Sorted by `lastActivity`, newest first. `origin: "discovered"` is a session polpo found running outside itself (VSCode, a terminal). `firstPrompt` of a discovered session comes from its transcript; for a session polpo started, it is the first prompt the session received (from the dashboard, the gateway or a takeover), never a message from another agent.
 
 ### `GET /v1/instances/:id`
 

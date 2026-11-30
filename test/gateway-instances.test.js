@@ -60,6 +60,13 @@ describe('Gateway /v1/instances', () => {
 
   afterEach(() => new Promise((r) => h.server.close(r)));
 
+
+  it('a session polpo drives shows its first prompt, filtered for secrets', async () => {
+    im.addMessage('phone-1', { role: 'user', content: 'deploy with sk-ant-' + 'b'.repeat(40) + ' please', source: 'dashboard' });
+    const out = await get(h, '/v1/instances');
+    const phone = out.body.instances.find((i) => i.instanceId === 'phone-1');
+    assert.match(phone.firstPrompt, /^deploy with \[redacted\] please$/);
+  });
   it('requires the bearer token', async () => {
     assert.equal((await get(h, '/v1/instances', {})).status, 401);
     assert.equal((await get(h, '/v1/instances/vscode-1/conversation', {})).status, 401);
