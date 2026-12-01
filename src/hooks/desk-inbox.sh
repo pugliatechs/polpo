@@ -1,0 +1,45 @@
+#!/bin/sh
+# Polpo desk inbox: a Claude Code Stop hook, run with "asyncRewake": true.
+#
+# After each turn of a Claude session open in VSCode or a terminal, it waits
+# in the background for messages other agents sent this session through
+# polpo's gateway (docs/gateway.md, "Messages"). When polpo hands it one, it
+# prints polpo's framed text on stderr and exits 2: Claude Code then wakes
+# the session, idle or not, and shows the text to the agent.
+#
+# It never gets in the session's way: anything unexpected (polpo not
+# running, the feature off, a session polpo drives itself) ends it with 0.
+# The agent token is read from polpo's server.json and sent to curl on
+# stdin, never on the command line where other users could see it.
+
+input=$(cat)
+sid=$(printf '%s' "$input" | grep -o '"session_id"[[:space:]]*:[[:space:]]*"[0-9A-Fa-f-]*"' | head -n 1 | sed 's/.*"\([0-9A-Fa-f-]*\)"$/\1/')
+[ -n "$sid" ] || exit 0
+
+info="${POLPO_SERVER_INFO:-$HOME/.config/polpo/server.json}"
+[ -r "$info" ] || exit 0
+port=$(grep -o '"port"[[:space:]]*:[[:space:]]*[0-9]*' "$info" | head -n 1 | grep -o '[0-9]*$')
+token=$(grep -o '"token"[[:space:]]*:[[:space:]]*"[A-Za-z0-9_-]*"' "$info" | head -n 1 | sed 's/.*"\([A-Za-z0-9_-]*\)"$/\1/')
+[ -n "$port" ] || exit 0
+command -v curl >/dev/null 2>&1 || exit 0
+
+# Stay under the hook's "timeout" (see polpo hooks).
+deadline=$(( $(date +%s) + ${POLPO_INBOX_WAIT_SECONDS:-3500} ))
+body=$(mktemp) || exit 0
+trap 'rm -f "$body"' EXIT
+
+while [ "$(date +%s)" -lt "$deadline" ]; do
+  if [ -n "$token" ]; then
+    code=$(printf 'header = "Authorization: Bearer %s"\n' "$token" | curl -s -K - -o "$body" -w '%{http_code}' --max-time 70 \
+      "http://127.0.0.1:$port/api/messages/inbox/$sid?wait=50")
+  else
+    code=$(curl -s -o "$body" -w '%{http_code}' --max-time 70 "http://127.0.0.1:$port/api/messages/inbox/$sid?wait=50")
+  fi
+  case "$code" in
+    200) cat "$body" >&2; exit 2 ;;
+    204) ;;
+    000) sleep "${POLPO_INBOX_RETRY_SECONDS:-15}" ;;  # polpo restarting or unreachable: try again
+    *) exit 0 ;;      # off, not a desk session, superseded, refused
+  esac
+done
+exit 0

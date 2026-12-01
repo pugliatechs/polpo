@@ -594,7 +594,9 @@ node bin/polpo.js hooks
 
 Add the output to `~/.claude/settings.json`. The bridge daemon auto-discovers the server token from `~/.config/polpo/server.json` — no manual token passing needed.
 
-> **Note**: Shell hooks from `settings.json` work with the `claude` CLI. The VS Code extension uses its own internal hook mechanism and does not execute shell hooks. For VS Code sessions, auto-discovery provides full conversation sync without hooks.
+> **Note**: Claude Code runs the hooks in `~/.claude/settings.json` in the terminal and in the VS Code extension alike. Auto-discovery syncs the conversation of either without hooks.
+
+`polpo hooks` also prints the inbox hook, a `Stop` hook that lets messages from other agents reach the Claude sessions you run in VSCode or a terminal (`POLPO_GATEWAY_MESSAGES=1` and `POLPO_GATEWAY_MESSAGES_DESK=1`; see "Messages" in [docs/gateway.md](docs/gateway.md)).
 
 ### Phone Takeover
 
@@ -797,7 +799,8 @@ Connect to `ws://<host>:<port>?role=agent&instanceId=<id>` as an agent, sending 
 | `POLPO_GATEWAY_APPROVALS` | off | `1` lets a caller put the approvals of the sessions it drives to you and bring back your answer |
 | `POLPO_GATEWAY_BROWSER` | off | `1` lets a caller start browser sessions in your Chrome (needs the two above) |
 | `POLPO_GATEWAY_MESSAGES` | off | `1` lets a caller send messages to live sessions, held until you let them through at the dashboard |
-| `POLPO_GATEWAY_MESSAGE_SENDERS` | empty | Sender principals whose messages skip the hold (the name is a claim: anyone with the key can give it) |
+| `POLPO_GATEWAY_MESSAGE_SENDERS` | empty | Sender principals whose messages skip the hold, or `*` for every sender (the name is a claim: anyone with the key can give it) |
+| `POLPO_GATEWAY_MESSAGES_DESK` | off | `1` also delivers messages to Claude sessions open in VSCode or a terminal, through the Stop hook `polpo hooks` prints |
 | `POLPO_GATEWAY_MESSAGE_TTL_MINUTES` | `60` | Minutes a message may wait before it expires |
 | `POLPO_BROWSER_SITES_FILE` | `~/.config/polpo/browser-sites.json` | Per-site commit levels (`free`, `plan`, `every-commit`) and the browser tools you unlock; mode 0600 |
 | `POLPO_BROWSER_GRANT_MAX_MINUTES` | `15` | Longest grant a browser plan can get (1 to 60) |

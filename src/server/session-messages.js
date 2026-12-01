@@ -27,6 +27,12 @@ const SWEEP_MS = 30_000;
 // polpo waits for the turn to end before handing back what it has.
 const MAX_REPLY_CHARS = 20_000;
 const REPLY_WAIT_MS = 6 * 60 * 60_000;
+// Desk sessions (open in VSCode or a terminal) wait for messages through
+// one inbox hook each; a cap keeps agent-token holders from opening many.
+const MAX_INBOXES = 200;
+const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Every sender skips the hold: the host trusts whoever holds the gateway key.
+const ANY_SENDER = '*';
 
 // A domain name of at least two labels: example.com, or <id>.localhost.
 const LABEL = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
@@ -53,17 +59,21 @@ function parsePrincipal(raw, kinds) {
 
 /**
  * Senders whose messages skip the hold: a comma-separated list of
- * principals. A malformed entry throws, so a typo stops polpo instead of
- * holding (or letting through) something else.
+ * principals, or `*` alone for every sender. A malformed entry throws, so
+ * a typo stops polpo instead of holding (or letting through) something else.
  */
 function parseAutoDeliverSenders(raw) {
   const out = new Set();
   if (raw === undefined || raw === null || String(raw).trim() === '') return out;
-  for (const part of String(raw).split(',')) {
-    const p = part.trim();
-    if (!p) continue;
+  const parts = String(raw).split(',').map((p) => p.trim()).filter(Boolean);
+  if (parts.includes(ANY_SENDER)) {
+    if (parts.length > 1) throw new Error('POLPO_GATEWAY_MESSAGE_SENDERS: * stands alone, it already means every sender');
+    out.add(ANY_SENDER);
+    return out;
+  }
+  for (const p of parts) {
     if (!parsePrincipal(p, SENDER_KINDS)) {
-      throw new Error('POLPO_GATEWAY_MESSAGE_SENDERS: ' + JSON.stringify(p) + ' is not a sender principal (person|avatar|service:name@domain)');
+      throw new Error('POLPO_GATEWAY_MESSAGE_SENDERS: ' + JSON.stringify(p) + ' is not a sender principal (person|avatar|service:name@domain), or * for every sender');
     }
     out.add(p);
   }
@@ -83,6 +93,10 @@ function parseTtlMinutes(raw) {
 
 function fail(error, message) {
   return { ok: false, error, message };
+}
+
+function isClaude(inst) {
+  return (inst.agentType || 'claude') === 'claude';
 }
 
 function awaitingReply(rec) {
@@ -119,6 +133,8 @@ class SessionMessages extends EventEmitter {
    * @param {Set<string>} [opts.autoDeliverSenders]
    * @param {number} [opts.ttlMinutes]
    * @param {object} [opts.browserGuard] - browser sessions refuse messages
+   * @param {boolean} [opts.desk] - also deliver to Claude sessions open in
+   *   VSCode or a terminal, through their inbox hook
    * @param {function(): number} [opts.now]
    * @param {boolean} [opts.sweep] - expire messages on a timer (default true)
    */
@@ -130,7 +146,13 @@ class SessionMessages extends EventEmitter {
     this.autoDeliverSenders = o.autoDeliverSenders || new Set();
     this.ttlMs = (o.ttlMinutes || DEFAULT_TTL_MINUTES) * 60_000;
     this.browserGuard = o.browserGuard || null;
+    this.desk = o.desk === true;
     this.now = o.now || Date.now;
+    // Desk sessions: Claude session id -> the inbox hook waiting now.
+    this.inboxes = new Map();
+    // Claude session ids whose inbox hook has checked in: the hook is
+    // installed for them, so a message can reach them at a turn's end.
+    this.hookSeen = new Set();
     // messageId -> record, oldest first.
     this.messages = new Map();
 
@@ -153,6 +175,10 @@ class SessionMessages extends EventEmitter {
 
   stop() {
     if (this._timer) clearInterval(this._timer);
+    // Waiting inbox hooks would hold polpo's shutdown until their wait ends;
+    // dropped, they try again until polpo is back.
+    for (const box of this.inboxes.values()) box.close('shutting_down');
+    this.inboxes.clear();
     if (this.instanceManager && typeof this.instanceManager.off === 'function') {
       if (this._onStatus) this.instanceManager.off('instance:status', this._onStatus);
       if (this._onGone) this.instanceManager.off('instance:disconnected', this._onGone);
@@ -167,7 +193,18 @@ class SessionMessages extends EventEmitter {
   refusal(inst) {
     if (!inst) return fail('instance_not_found', 'No such session.');
     if (inst.canReceivePrompts === false) {
-      return fail('not_driven_by_polpo', 'polpo only watches this session (it runs in VSCode or a terminal), so it cannot deliver anything to it.');
+      if (!this.desk || !isClaude(inst) || !inst.sessionId) {
+        return fail('not_driven_by_polpo', 'polpo only watches this session (it runs in VSCode or a terminal), so it cannot deliver anything to it.');
+      }
+      if (!this.hookSeen.has(inst.sessionId)) {
+        return fail('no_inbox_hook', 'This session runs in VSCode or a terminal, and its inbox hook has not checked in: install polpo\'s hooks (polpo hooks) and let the session finish a turn.');
+      }
+      // With every permission bypassed, a message could make the agent do
+      // anything: polpo does not deliver into such a session.
+      const ctl = this.sessionController;
+      if (ctl && typeof ctl.deskPermissionMode === 'function' && ctl.deskPermissionMode(inst) === 'bypassPermissions') {
+        return fail('bypass_session', 'This session runs with every permission bypassed (bypassPermissions); polpo does not put other agents\' messages into it.');
+      }
     }
     if (typeof inst.heldBy === 'string' && inst.heldBy.indexOf('campaign:') === 0) {
       return fail('campaign_session', 'A campaign drives this session; its operator steers it through the campaign.');
@@ -212,7 +249,7 @@ class SessionMessages extends EventEmitter {
     }
 
     const now = this.now();
-    const auto = this.autoDeliverSenders.has(from);
+    const auto = this.autoDeliverSenders.has(ANY_SENDER) || this.autoDeliverSenders.has(from);
     const rec = {
       messageId: 'msg_' + crypto.randomBytes(8).toString('hex'),
       instanceId,
@@ -391,6 +428,7 @@ class SessionMessages extends EventEmitter {
     }
     // The markers are kept: the dashboard trusts a framed prompt read back
     // from the transcript only when polpo delivered each of its blocks.
+    if (inst.canReceivePrompts === false) return this._deliverToDesk(inst, queued);
     for (const rec of queued) rec.marker = crypto.randomBytes(8).toString('hex');
     const out = this.sessionController.sendPrompt(instanceId, frameForAgent(queued), {
       source: 'message',
@@ -410,6 +448,71 @@ class SessionMessages extends EventEmitter {
       for (const rec of queued) this._finish(rec, 'failed', out.error);
       return;
     }
+    this._delivered(inst, queued);
+  }
+
+  // A desk session takes messages only through its inbox hook, which
+  // Claude Code runs in the background after each turn: handed the framed
+  // text, the hook wakes the session with it. No hook waiting: they stay
+  // queued until one checks in, or they expire.
+  _deliverToDesk(inst, queued) {
+    const box = this.inboxes.get(inst.sessionId);
+    if (!box) return;
+    const markers = queued.map(() => crypto.randomBytes(8).toString('hex'));
+    queued.forEach((rec, i) => { rec.marker = markers[i]; });
+    if (!box.send(frameForAgent(queued))) {
+      for (const rec of queued) rec.marker = undefined;
+      return;
+    }
+    this.inboxes.delete(inst.sessionId);
+    for (const rec of queued) {
+      this.instanceManager.addMessage(inst.id, {
+        role: 'user', content: rec.text, source: 'message',
+        from: rec.from, for: rec.for || undefined, messageId: rec.messageId,
+      });
+    }
+    this._delivered(this.instanceManager.get(inst.id) || inst, queued);
+  }
+
+  /**
+   * A desk session's inbox hook checks in to wait for messages.
+   *
+   * @param {string} sessionId - the Claude session id the hook runs in
+   * @param {function(string): boolean} send - hands the framed text to the
+   *   hook; false when it is gone
+   * @param {function(string): void} close - ends the wait ('superseded', or
+   *   'shutting_down' when polpo stops)
+   * @returns {{ok: true, release: function(): void} | {ok: false, error: string, message: string}}
+   */
+  openInbox(sessionId, send, close) {
+    if (!this.desk) return fail('desk_messages_not_enabled', 'This host does not deliver messages to VSCode or terminal sessions (POLPO_GATEWAY_MESSAGES_DESK=1).');
+    if (typeof sessionId !== 'string' || !SESSION_ID_RE.test(sessionId)) return fail('invalid_session_id', 'Not a Claude session id.');
+    const inst = this._deskInstance(sessionId);
+    if (!inst) return fail('not_a_desk_session', 'No Claude session polpo only watches has this id.');
+    const prev = this.inboxes.get(sessionId);
+    if (!prev && this.inboxes.size >= MAX_INBOXES) return fail('too_many_inboxes', 'Too many inbox hooks are waiting.');
+    this.hookSeen.add(sessionId);
+    if (prev) {
+      this.inboxes.delete(sessionId);
+      prev.close('superseded');
+    }
+    const box = { send, close };
+    this.inboxes.set(sessionId, box);
+    this._deliver(inst.id);
+    const release = () => { if (this.inboxes.get(sessionId) === box) this.inboxes.delete(sessionId); };
+    return { ok: true, release };
+  }
+
+  _deskInstance(sessionId) {
+    for (const row of this.instanceManager.getAll()) {
+      if (row.sessionId !== sessionId) continue;
+      const inst = this.instanceManager.get(row.id);
+      if (inst && inst.canReceivePrompts === false && isClaude(inst)) return inst;
+    }
+    return null;
+  }
+
+  _delivered(inst, queued) {
     const now = this.now();
     // Where each landed in the conversation: the reply follows it.
     const conv = Array.isArray(inst.conversation) ? inst.conversation : [];
@@ -535,6 +638,9 @@ module.exports = {
   MAX_PENDING_PER_SESSION,
   MAX_REPLY_CHARS,
   REPLY_WAIT_MS,
+  MAX_INBOXES,
+  SESSION_ID_RE,
+  ANY_SENDER,
   SENDER_KINDS,
   FOR_KINDS,
 };

@@ -370,23 +370,36 @@ function createServer(options = {}) {
   let sessionMessages = null;
   if (process.env.POLPO_GATEWAY_MESSAGES === '1') {
     if (options.gateway) {
-      const { SessionMessages, parseAutoDeliverSenders, parseTtlMinutes } = require('./session-messages');
+      const { SessionMessages, parseAutoDeliverSenders, parseTtlMinutes, ANY_SENDER } = require('./session-messages');
       const autoDeliverSenders = parseAutoDeliverSenders(process.env.POLPO_GATEWAY_MESSAGE_SENDERS);
+      const desk = process.env.POLPO_GATEWAY_MESSAGES_DESK === '1';
       sessionMessages = new SessionMessages({
         instanceManager,
         sessionController,
         browserGuard,
         autoDeliverSenders,
+        desk,
         ttlMinutes: parseTtlMinutes(process.env.POLPO_GATEWAY_MESSAGE_TTL_MINUTES),
       });
-      log.warn('Gateway callers may send messages to live sessions; each waits for you at the dashboard (POLPO_GATEWAY_MESSAGES=1).');
-      if (autoDeliverSenders.size) {
-        log.warn(`Messages that name these senders reach the agent without your review: ${[...autoDeliverSenders].join(', ')}. `
-          + 'The name is a claim: anyone with the gateway key can give it.');
+      if (autoDeliverSenders.has(ANY_SENDER)) {
+        log.warn('Gateway callers may send messages to live sessions, and every message reaches the agent without your review '
+          + '(POLPO_GATEWAY_MESSAGE_SENDERS=*): anyone with the gateway key can put text into these sessions.');
+      } else {
+        log.warn('Gateway callers may send messages to live sessions; each waits for you at the dashboard (POLPO_GATEWAY_MESSAGES=1).');
+        if (autoDeliverSenders.size) {
+          log.warn(`Messages that name these senders reach the agent without your review: ${[...autoDeliverSenders].join(', ')}. `
+            + 'The name is a claim: anyone with the gateway key can give it.');
+        }
+      }
+      if (desk) {
+        log.warn('Messages also reach Claude sessions open in VSCode or a terminal, through their inbox hook (POLPO_GATEWAY_MESSAGES_DESK=1). '
+          + 'Those sessions run with your settings files\' allow rules and their own permission mode.');
       }
     } else {
       log.warn('POLPO_GATEWAY_MESSAGES=1 needs the gateway (--gateway); ignored.');
     }
+  } else if (process.env.POLPO_GATEWAY_MESSAGES_DESK === '1') {
+    log.warn('POLPO_GATEWAY_MESSAGES_DESK=1 needs POLPO_GATEWAY_MESSAGES=1; ignored.');
   }
 
   app.use('/api', createApiRouter(instanceManager, getAuthState, pushManager, outboxManager, () => tunnelInfo, sessionController,

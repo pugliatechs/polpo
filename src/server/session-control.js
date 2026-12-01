@@ -319,12 +319,24 @@ function foreignWriterSince(entries, baselineUuid) {
  * @returns {?string}
  */
 function sessionPermissionMode(entries) {
+  const mode = lastDeskPermissionMode(entries);
+  return mode && INHERITABLE_PERMISSION_MODES.has(mode) ? mode : null;
+}
+
+/**
+ * The permission mode the session was last used with outside polpo, as
+ * recorded on its prompts, whatever it is ('bypassPermissions' included),
+ * or null when none is recorded.
+ *
+ * @returns {?string}
+ */
+function lastDeskPermissionMode(entries) {
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i];
     if (!e || e.type !== 'user' || e.isSidechain) continue;
     if (POLPO_WRITERS.has(e.entrypoint)) continue;
     if (typeof e.permissionMode !== 'string') continue;
-    return INHERITABLE_PERMISSION_MODES.has(e.permissionMode) ? e.permissionMode : null;
+    return e.permissionMode;
   }
   return null;
 }
@@ -520,6 +532,12 @@ class SessionController {
       try { return sessions.findSessionFile(inst.sessionId) || null; } catch { return null; }
     }
     return null;
+  }
+
+  /** The mode a session polpo only watches was last used with at the desk. */
+  deskPermissionMode(inst) {
+    const p = this.transcriptPathFor(inst);
+    return p ? lastDeskPermissionMode(readTranscriptTail(p)) : null;
   }
 
   /**
@@ -1057,6 +1075,7 @@ module.exports = {
   SessionController,
   transcriptActivity,
   sessionPermissionMode,
+  lastDeskPermissionMode,
   parseAllowedPermissionModes,
   INHERITABLE_PERMISSION_MODES,
   CHOOSABLE_PERMISSION_MODES,

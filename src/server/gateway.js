@@ -179,6 +179,7 @@ function createGatewayRouter(opts) {
       messages: {
         enabled: !!messages,
         ttlMinutes: messages ? Math.round(messages.ttlMs / 60_000) : null,
+        deskSessions: !!(messages && messages.desk),
       },
     });
   });
@@ -452,12 +453,21 @@ function createGatewayRouter(opts) {
   }
 
   // GET /v1/instances: every live instance, newest activity first.
+  // A live instance as callers see it; with messages on, whether a message
+  // can reach it now (takesMessages), so a caller need not guess from
+  // origin and canReceivePrompts.
+  function describeLive(inst) {
+    const out = sessionControl.describeInstance(inst);
+    if (messages) out.takesMessages = !NOT_DRIVABLE.has(sessionControl.originOf(inst)) && !messages.refusal(inst);
+    return out;
+  }
+
   router.get('/instances', catalogueLimiter, (req, res) => {
     if (!instanceManager) return res.status(503).json({ error: 'instances_not_supported' });
     const list = (instanceManager.getAll() || [])
       .map((summary) => findInstance(summary.id))
       .filter(Boolean)
-      .map(sessionControl.describeInstance)
+      .map(describeLive)
       .sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0));
     res.json({ instances: list });
   });
@@ -470,7 +480,7 @@ function createGatewayRouter(opts) {
     }
     const inst = findInstance(req.params.id);
     if (!inst) return res.status(404).json({ error: 'instance_not_found' });
-    res.json(sessionControl.describeInstance(inst));
+    res.json(describeLive(inst));
   });
 
   // GET /v1/instances/:id/conversation?since=<seq>&limit=<n>: messages
@@ -815,7 +825,9 @@ function createGatewayRouter(opts) {
       case 'not_driven_by_polpo':
       case 'campaign_session':
       case 'browser_session':
-      case 'too_many_messages': return 409;
+      case 'too_many_messages':
+      case 'no_inbox_hook':
+      case 'bypass_session': return 409;
       case 'invalid_from':
       case 'invalid_for':
       case 'invalid_text': return 400;

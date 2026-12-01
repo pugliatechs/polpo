@@ -113,6 +113,10 @@ const { normalizeTimestamp } = require('./normalize-timestamp');
  * @param {number} [extras.screenshotMaxBytes] - cap on a plan's screenshot
  * @param {object} [extras.sessionMessages] - SessionMessages (enables /api/messages)
  */
+// How long one inbox request of a desk session's hook waits (seconds).
+const INBOX_DEFAULT_WAIT_S = 50;
+const INBOX_MAX_WAIT_S = 55;
+
 function createApiRouter(instanceManager, getAuthState, pushManager, outboxManager, getTunnelInfo, sessionController, extras) {
   const router = express.Router();
 
@@ -1426,6 +1430,51 @@ function createApiRouter(instanceManager, getAuthState, pushManager, outboxManag
   router.get('/messages', (req, res) => {
     if (!sessionMessages) return res.json({ enabled: false, messages: [], delivered: [] });
     res.json({ enabled: true, messages: sessionMessages.held(), delivered: sessionMessages.deliveredFrames() });
+  });
+
+  // GET /api/messages/inbox/:sessionId?wait=<seconds>: the inbox hook of a
+  // Claude session open in VSCode or a terminal waits here for messages
+  // (src/hooks/desk-inbox.sh). 200 with the framed text to wake the session
+  // with, 204 when nothing came within the wait (the hook asks again), 409
+  // when a newer hook of the same session took over, other errors when
+  // this session takes no messages (the hook stops).
+  router.get('/messages/inbox/:sessionId', (req, res) => {
+    if (!sessionMessages) return res.status(503).json({ error: 'messages_not_enabled' });
+    const waitRaw = Number(req.query.wait);
+    const waitMs = (Number.isFinite(waitRaw) ? Math.min(Math.max(Math.floor(waitRaw), 0), INBOX_MAX_WAIT_S) : INBOX_DEFAULT_WAIT_S) * 1000;
+    let done = false;
+    let timer = null;
+    let release = null;
+    const finish = (fn) => {
+      if (done) return false;
+      done = true;
+      clearTimeout(timer);
+      if (release) release();
+      fn();
+      return true;
+    };
+    const send = (text) => {
+      if (done || res.writableEnded || req.socket.destroyed) return false;
+      return finish(() => res.status(200).type('text/plain; charset=utf-8').set('Cache-Control', 'no-store').send(text));
+    };
+    // Superseded: a newer hook of the session waits now, this one stops.
+    // Shutting down: drop the connection, so the hook tries again until
+    // polpo is back instead of stopping.
+    const close = (reason) => finish(() => {
+      if (reason === 'shutting_down') req.socket.destroy();
+      else res.status(409).json({ error: reason });
+    });
+    const out = sessionMessages.openInbox(String(req.params.sessionId), send, close);
+    if (!out.ok) {
+      const status = out.error === 'invalid_session_id' ? 400
+        : out.error === 'not_a_desk_session' ? 404
+        : out.error === 'too_many_inboxes' ? 429 : 503;
+      return res.status(status).json({ error: out.error, message: out.message });
+    }
+    if (done) return out.release();
+    release = out.release;
+    timer = setTimeout(() => finish(() => res.status(204).end()), waitMs);
+    res.on('close', () => finish(() => {}));
   });
 
   router.post('/messages/:messageId', (req, res) => {

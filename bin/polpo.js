@@ -637,6 +637,33 @@ function printHooks() {
   console.log(JSON.stringify(config, null, 2));
   console.log('\n  Or for phone-based approval mode, set POLPO_APPROVE=1 in the PreToolUse command:');
   console.log(`  "command": "POLPO_APPROVE=1 node ${path.join(hooksDir, 'pre-tool-use.js')}"\n`);
+
+  console.log('  To let messages from other agents reach the Claude sessions you run in VSCode or a terminal');
+  console.log('  (POLPO_GATEWAY_MESSAGES=1 and POLPO_GATEWAY_MESSAGES_DESK=1), add this Stop hook as well:\n');
+  console.log(JSON.stringify(deskInboxHook(hooksDir), null, 2));
+  console.log('\n  It waits in the background after each turn and wakes the session when polpo hands it a message.\n');
+}
+
+/** The Stop hook that delivers messages to desk sessions (src/hooks/desk-inbox.sh). */
+function deskInboxHook(hooksDir) {
+  const path = require('path');
+  return {
+    hooks: {
+      Stop: [
+        {
+          hooks: [
+            {
+              type: 'command',
+              command: path.join(hooksDir, 'desk-inbox.sh'),
+              asyncRewake: true,
+              // The script stops waiting at 3500 s, under this limit.
+              timeout: 3600,
+            },
+          ],
+        },
+      ],
+    },
+  };
 }
 
 // ---- `polpo profile` ----
