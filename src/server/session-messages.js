@@ -15,6 +15,11 @@
 const crypto = require('crypto');
 const EventEmitter = require('events');
 const { redactSecrets } = require('./redact');
+const { CHOOSABLE_PERMISSION_MODES } = require('./session-control');
+
+// The permission modes a desk session may run in to take messages: the
+// ones a gateway caller may choose, so never bypassPermissions.
+const DESK_PERMISSION_MODES = CHOOSABLE_PERMISSION_MODES;
 
 const MESSAGE_ID_RE = /^msg_[0-9a-f]{16}$/;
 const MAX_TEXT_CHARS = 20_000;
@@ -200,10 +205,16 @@ class SessionMessages extends EventEmitter {
         return fail('no_inbox_hook', 'This session runs in VSCode or a terminal, and its inbox hook has not checked in: install polpo\'s hooks (polpo hooks) and let the session finish a turn.');
       }
       // With every permission bypassed, a message could make the agent do
-      // anything: polpo does not deliver into such a session.
+      // anything: polpo does not deliver into such a session. A mode it
+      // cannot read, or does not know, is refused too: the check fails
+      // closed.
       const ctl = this.sessionController;
-      if (ctl && typeof ctl.deskPermissionMode === 'function' && ctl.deskPermissionMode(inst) === 'bypassPermissions') {
+      const mode = ctl && typeof ctl.deskPermissionMode === 'function' ? ctl.deskPermissionMode(inst) : null;
+      if (mode === 'bypassPermissions') {
         return fail('bypass_session', 'This session runs with every permission bypassed (bypassPermissions); polpo does not put other agents\' messages into it.');
+      }
+      if (!DESK_PERMISSION_MODES.has(mode)) {
+        return fail('unknown_permission_mode', 'polpo cannot tell which permission mode this session runs in, so it does not deliver into it; it can once the session has taken a prompt at the desk.');
       }
     }
     if (typeof inst.heldBy === 'string' && inst.heldBy.indexOf('campaign:') === 0) {

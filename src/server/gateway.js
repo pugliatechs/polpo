@@ -827,7 +827,8 @@ function createGatewayRouter(opts) {
       case 'browser_session':
       case 'too_many_messages':
       case 'no_inbox_hook':
-      case 'bypass_session': return 409;
+      case 'bypass_session':
+      case 'unknown_permission_mode': return 409;
       case 'invalid_from':
       case 'invalid_for':
       case 'invalid_text': return 400;

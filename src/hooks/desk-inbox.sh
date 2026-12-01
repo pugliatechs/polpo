@@ -10,7 +10,8 @@
 # It never gets in the session's way: anything unexpected (polpo not
 # running, the feature off, a session polpo drives itself) ends it with 0.
 # The agent token is read from polpo's server.json and sent to curl on
-# stdin, never on the command line where other users could see it.
+# stdin, never on the command line where other users could see it, and
+# only while the polpo process that file names is alive.
 
 input=$(cat)
 sid=$(printf '%s' "$input" | grep -o '"session_id"[[:space:]]*:[[:space:]]*"[0-9A-Fa-f-]*"' | head -n 1 | sed 's/.*"\([0-9A-Fa-f-]*\)"$/\1/')
@@ -18,17 +19,32 @@ sid=$(printf '%s' "$input" | grep -o '"session_id"[[:space:]]*:[[:space:]]*"[0-9
 
 info="${POLPO_SERVER_INFO:-$HOME/.config/polpo/server.json}"
 [ -r "$info" ] || exit 0
-port=$(grep -o '"port"[[:space:]]*:[[:space:]]*[0-9]*' "$info" | head -n 1 | grep -o '[0-9]*$')
-token=$(grep -o '"token"[[:space:]]*:[[:space:]]*"[A-Za-z0-9_-]*"' "$info" | head -n 1 | sed 's/.*"\([A-Za-z0-9_-]*\)"$/\1/')
-[ -n "$port" ] || exit 0
 command -v curl >/dev/null 2>&1 || exit 0
+
+# Read polpo's server file again before each request, and send nothing
+# unless the polpo process it names is alive: after polpo stops or
+# crashes, its port is free for any local program to take, and that one
+# must not get the token or put text into the session. kill -0 succeeds
+# only on a live process of this same user.
+polpo_up() {
+  [ -r "$info" ] || return 1
+  pid=$(grep -o '"pid"[[:space:]]*:[[:space:]]*[0-9]*' "$info" | head -n 1 | grep -o '[0-9]*$')
+  port=$(grep -o '"port"[[:space:]]*:[[:space:]]*[0-9]*' "$info" | head -n 1 | grep -o '[0-9]*$')
+  token=$(grep -o '"token"[[:space:]]*:[[:space:]]*"[A-Za-z0-9_-]*"' "$info" | head -n 1 | sed 's/.*"\([A-Za-z0-9_-]*\)"$/\1/')
+  [ -n "$pid" ] && [ -n "$port" ] && kill -0 "$pid" 2>/dev/null
+}
 
 # Stay under the hook's "timeout" (see polpo hooks).
 deadline=$(( $(date +%s) + ${POLPO_INBOX_WAIT_SECONDS:-3500} ))
+retry="${POLPO_INBOX_RETRY_SECONDS:-15}"
 body=$(mktemp) || exit 0
 trap 'rm -f "$body"' EXIT
 
 while [ "$(date +%s)" -lt "$deadline" ]; do
+  if ! polpo_up; then
+    sleep "$retry"  # polpo stopped or restarting: wait for it, send nothing
+    continue
+  fi
   if [ -n "$token" ]; then
     code=$(printf 'header = "Authorization: Bearer %s"\n' "$token" | curl -s -K - -o "$body" -w '%{http_code}' --max-time 70 \
       "http://127.0.0.1:$port/api/messages/inbox/$sid?wait=50")
@@ -38,7 +54,7 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   case "$code" in
     200) cat "$body" >&2; exit 2 ;;
     204) ;;
-    000) sleep "${POLPO_INBOX_RETRY_SECONDS:-15}" ;;  # polpo restarting or unreachable: try again
+    000) sleep "$retry" ;;  # polpo restarting or unreachable: try again
     *) exit 0 ;;      # off, not a desk session, superseded, refused
   esac
 done

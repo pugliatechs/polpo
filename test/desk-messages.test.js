@@ -1,15 +1,15 @@
 'use strict';
 
-const { describe, it, beforeEach, afterEach } = require('node:test');
+const { describe, it, before, after, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const express = require('express');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const http = require('http');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const InstanceManager = require('../src/server/instances');
-const { SessionController } = require('../src/server/session-control');
+const { SessionController, deskPermissionModeIn } = require('../src/server/session-control');
 const { createApiRouter } = require('../src/server/api');
 const { createGatewayRouter } = require('../src/server/gateway');
 const {
@@ -26,6 +26,22 @@ const SENDER = 'avatar:openclaw@example.com';
 const SID = '4240edf8-58da-4e08-a336-3940c168cb03';
 const SID2 = '0f23c79e-6ec2-4660-8f9f-69a176870fa8';
 
+// Desk sessions' transcripts: the permission mode polpo reads comes from
+// their last prompt at the desk.
+let TRANSCRIPTS;
+let transcriptCount = 0;
+before(() => { TRANSCRIPTS = fs.mkdtempSync(path.join(os.tmpdir(), 'polpo-desk-transcripts-')); });
+after(() => fs.rmSync(TRANSCRIPTS, { recursive: true, force: true }));
+
+const deskPrompt = (mode) => JSON.stringify({ type: 'user', entrypoint: 'claude-vscode', permissionMode: mode, message: { role: 'user', content: 'x' } }) + '\n';
+
+/** A transcript whose last desk prompt ran in `mode`. */
+function transcriptWith(mode) {
+  const p = path.join(TRANSCRIPTS, 'session-' + (++transcriptCount) + '.jsonl');
+  fs.writeFileSync(p, mode ? deskPrompt(mode) : '');
+  return p;
+}
+
 function setup(opts) {
   const im = new InstanceManager();
   const ctl = new SessionController({ instanceManager: im });
@@ -35,6 +51,7 @@ function setup(opts) {
   }, opts || {}));
   // A Claude session open in VSCode: polpo only watches it.
   im.register({ id: 'vs-1', name: 'Desk', type: 'vscode', cwd: '/home/u/app', sessionId: SID, canReceivePrompts: false, agentType: 'claude' });
+  im.get('vs-1').transcriptPath = transcriptWith('default');
   im.updateStatus('vs-1', 'idle');
   return { im, ctl, sm, clock };
 }
@@ -167,7 +184,7 @@ describe('desk sessions: messages through the inbox hook', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'polpo-desk-mode-'));
     try {
       const transcript = path.join(dir, SID + '.jsonl');
-      const prompt = (mode) => JSON.stringify({ type: 'user', entrypoint: 'claude-vscode', permissionMode: mode, message: { role: 'user', content: 'x' } }) + '\n';
+      const prompt = deskPrompt;
       fs.writeFileSync(transcript, prompt('auto'));
       t.im.get('vs-1').transcriptPath = transcript;
       const h = hook();
@@ -183,6 +200,67 @@ describe('desk sessions: messages through the inbox hook', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('fails closed when it cannot tell the permission mode', () => {
+    const h = hook();
+    t.sm.openInbox(SID, h.send, h.close);
+    const inst = t.im.get('vs-1');
+    // No prompt at the desk yet, no transcript at all, or a mode polpo does
+    // not know: refused alike.
+    for (const p of [transcriptWith(null), path.join(TRANSCRIPTS, 'missing.jsonl'), transcriptWith('yolo')]) {
+      inst.transcriptPath = p;
+      assert.equal(t.sm.submit('vs-1', { from: SENDER, text: 'x', client: 'c' }).error, 'unknown_permission_mode', p);
+    }
+    // Every mode the operator may pick is taken.
+    for (const mode of ['default', 'acceptEdits', 'auto', 'plan', 'dontAsk']) {
+      inst.transcriptPath = transcriptWith(mode);
+      assert.equal(t.sm.refusal(inst), null, mode);
+    }
+    // Without a session controller to read the transcript, nothing goes in.
+    const bare = new SessionMessages({ instanceManager: t.im, sweep: false, desk: true });
+    try {
+      bare.openInbox(SID, () => true, () => {});
+      assert.equal(bare.refusal(inst).error, 'unknown_permission_mode');
+    } finally {
+      bare.stop();
+    }
+    assert.equal(h.got.length, 0);
+  });
+
+  it('finds the last desk prompt behind a long turn, and reads only what was appended', () => {
+    // Only prompts carry the mode; tool output after the last one can run
+    // far past the tail polpo reads for everything else.
+    const p = transcriptWith('auto');
+    const toolResult = JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'x'.repeat(64 * 1024) }] } }) + '\n';
+    fs.appendFileSync(p, toolResult.repeat(12));
+    assert.ok(fs.statSync(p).size > 768 * 1024);
+    const records = new Map();
+    assert.equal(deskPermissionModeIn(p, records), 'auto');
+    // A prompt half written is not read until its line is complete.
+    const line = deskPrompt('bypassPermissions');
+    fs.appendFileSync(p, line.slice(0, 40));
+    assert.equal(deskPermissionModeIn(p, records), 'auto');
+    fs.appendFileSync(p, line.slice(40));
+    assert.equal(deskPermissionModeIn(p, records), 'bypassPermissions');
+    fs.appendFileSync(p, toolResult);
+    assert.equal(deskPermissionModeIn(p, records), 'bypassPermissions', 'kept across later tool output');
+    // A transcript that shrank is read again from its end.
+    fs.writeFileSync(p, deskPrompt('plan'));
+    assert.equal(deskPermissionModeIn(p, records), 'plan');
+    // Gone: nothing, and nothing kept.
+    fs.rmSync(p);
+    assert.equal(deskPermissionModeIn(p, records), null);
+    assert.equal(records.has(p), false);
+    // The session controller goes through the same record.
+    const inst = t.im.get('vs-1');
+    inst.transcriptPath = transcriptWith('acceptEdits');
+    fs.appendFileSync(inst.transcriptPath, toolResult.repeat(12));
+    assert.equal(t.ctl.deskPermissionMode(inst), 'acceptEdits');
+    t.sm.openInbox(SID, () => true, () => {});
+    assert.equal(t.sm.refusal(inst), null);
+    fs.appendFileSync(inst.transcriptPath, deskPrompt('bypassPermissions'));
+    assert.equal(t.sm.refusal(inst).error, 'bypass_session');
   });
 
   it('caps the hooks waiting at once', () => {
@@ -306,6 +384,14 @@ describe('the gateway shows which sessions take messages', () => {
         body: JSON.stringify({ from: SENDER, text: 'hi' }),
       });
       assert.equal(r.status, 202);
+      t.im.get('vs-1').transcriptPath = transcriptWith(null);
+      const unknown = await fetch(base + '/instances/vs-1/messages', {
+        method: 'POST', headers: { Authorization: 'Bearer ' + KEY, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from: SENDER, text: 'hi' }),
+      });
+      assert.equal(unknown.status, 409);
+      assert.equal((await unknown.json()).error, 'unknown_permission_mode');
+      assert.equal((await get('/instances/vs-1')).takesMessages, false);
     } finally {
       t.sm.stop();
       await new Promise((r) => server.close(r));
@@ -374,6 +460,30 @@ describe('the inbox hook script (src/hooks/desk-inbox.sh)', () => {
     assert.equal(out.code, 2);
     assert.match(out.stderr, /after a restart/);
     assert.equal(seen.length, 2);
+  });
+
+  it('sends nothing while the polpo its server file names is gone, then picks up the new one', async () => {
+    // polpo crashed: its file is left behind and its port is free for any
+    // local program to take. The hook neither sends the token there nor
+    // takes text from it, and carries on once a new polpo has written its
+    // file (with a new token).
+    const info = path.join(dir, 'server.json');
+    const deadPid = spawnSync('true').pid;
+    const port = server.address().port;
+    fs.writeFileSync(info, JSON.stringify({ pid: deadPid, port, token: 'old-token' }));
+    replies.push({ status: 200, type: 'text/plain', body: 'polpo relays a message from the new polpo' });
+    const pending = run(STOP_INPUT, { POLPO_INBOX_RETRY_SECONDS: '0' });
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(seen.length, 0, 'nothing sent to a port no live polpo holds');
+    fs.rmSync(info);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(seen.length, 0, 'nor while polpo restarts without a file');
+    fs.writeFileSync(info, JSON.stringify({ pid: process.pid, port, token: 'new-token' }));
+    const out = await pending;
+    assert.equal(out.code, 2);
+    assert.match(out.stderr, /from the new polpo/);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].auth, 'Bearer new-token');
   });
 
   it('stops quietly when the session takes nothing, or polpo says no', async () => {

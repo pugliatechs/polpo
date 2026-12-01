@@ -269,6 +269,81 @@ function readTranscriptTail(filePath, maxBytes) {
   }
 }
 
+/**
+ * Parsed entries in the complete lines of a JSONL transcript from byte
+ * `start` to its end. With `align`, the first line is dropped unless
+ * `start` is 0, as it may begin mid-line.
+ *
+ * @returns {?{entries: Array<object>, next: number}} `next` is where the
+ *   last complete line ends; null when the file is unreadable or shorter
+ *   than `start`
+ */
+function readTranscriptFrom(filePath, start, align) {
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const size = fs.fstatSync(fd).size;
+    if (size < start) return null;
+    const buf = Buffer.alloc(size - start);
+    fs.readSync(fd, buf, 0, buf.length, start);
+    const lastNl = buf.lastIndexOf(0x0a);
+    if (lastNl < 0) return { entries: [], next: start };
+    const lines = buf.subarray(0, lastNl).toString('utf8').split('\n');
+    if (align && start > 0) lines.shift();
+    const entries = [];
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try { entries.push(JSON.parse(line)); } catch { /* malformed */ }
+    }
+    return { entries, next: start + lastNl + 1 };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) { try { fs.closeSync(fd); } catch {} }
+  }
+}
+
+// How far back polpo looks for a desk session's last prompt when it has
+// none on record: only prompts carry the permission mode, and a turn with
+// large tool output pushes the last one far from the end.
+const DESK_MODE_SCAN_BYTES = [TRANSCRIPT_TAIL_BYTES, 4 * 1024 * 1024, 16 * 1024 * 1024];
+const MAX_DESK_MODE_RECORDS = 500;
+
+/**
+ * The permission mode a desk session's transcript last recorded on a
+ * prompt (lastDeskPermissionMode), kept in `records` per path so that
+ * later calls read only what was appended since.
+ *
+ * @param {string} filePath
+ * @param {Map<string, {next: number, mode: ?string}>} records
+ * @returns {?string} null when none is found within the scan limit
+ */
+function deskPermissionModeIn(filePath, records) {
+  let size;
+  try { size = fs.statSync(filePath).size; } catch { records.delete(filePath); return null; }
+  const known = records.get(filePath);
+  if (known && size - known.next <= DESK_MODE_SCAN_BYTES[DESK_MODE_SCAN_BYTES.length - 1]) {
+    const read = readTranscriptFrom(filePath, known.next, false);
+    if (read) {
+      const mode = lastDeskPermissionMode(read.entries);
+      if (mode) known.mode = mode;
+      known.next = read.next;
+      return known.mode;
+    }
+  }
+  records.delete(filePath);
+  let found = null;
+  for (const limit of DESK_MODE_SCAN_BYTES) {
+    const read = readTranscriptFrom(filePath, Math.max(0, size - limit), true);
+    if (!read) return null;
+    found = { next: read.next, mode: lastDeskPermissionMode(read.entries) };
+    if (found.mode || size <= limit) break;
+  }
+  if (records.size >= MAX_DESK_MODE_RECORDS) records.delete(records.keys().next().value);
+  records.set(filePath, found);
+  return found.mode;
+}
+
 /** A turn in the main conversation, as opposed to metadata or a subagent. */
 function isConversational(entry) {
   return !!entry && (entry.type === 'user' || entry.type === 'assistant') && !entry.isSidechain;
@@ -502,6 +577,8 @@ class SessionController {
     this.agents = new Map();
     // instanceId -> { baselineUuid, heldBy }
     this.held = new Map();
+    // transcript path -> the permission mode its last desk prompt recorded
+    this._deskModes = new Map();
     // Instances whose transcript polpo has been asked to watch.
     this._watched = new Set();
   }
@@ -537,7 +614,8 @@ class SessionController {
   /** The mode a session polpo only watches was last used with at the desk. */
   deskPermissionMode(inst) {
     const p = this.transcriptPathFor(inst);
-    return p ? lastDeskPermissionMode(readTranscriptTail(p)) : null;
+    if (!p) return null;
+    return deskPermissionModeIn(p, this._deskModes);
   }
 
   /**
@@ -1076,6 +1154,8 @@ module.exports = {
   transcriptActivity,
   sessionPermissionMode,
   lastDeskPermissionMode,
+  deskPermissionModeIn,
+  DESK_MODE_SCAN_BYTES,
   parseAllowedPermissionModes,
   INHERITABLE_PERMISSION_MODES,
   CHOOSABLE_PERMISSION_MODES,
