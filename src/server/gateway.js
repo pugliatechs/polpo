@@ -458,7 +458,13 @@ function createGatewayRouter(opts) {
   // origin and canReceivePrompts.
   function describeLive(inst) {
     const out = sessionControl.describeInstance(inst);
-    if (messages) out.takesMessages = !NOT_DRIVABLE.has(sessionControl.originOf(inst)) && !messages.refusal(inst);
+    if (messages) {
+      out.takesMessages = !NOT_DRIVABLE.has(sessionControl.originOf(inst)) && !messages.refusal(inst);
+      // A desk session takes a message at once only while its hook waits;
+      // otherwise at the end of its next turn.
+      const waiting = typeof messages.inboxWaiting === 'function' ? messages.inboxWaiting(inst) : null;
+      if (waiting !== null) out.inboxWaiting = waiting;
+    }
     return out;
   }
 

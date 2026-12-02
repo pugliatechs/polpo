@@ -36,6 +36,10 @@ const REPLY_WAIT_MS = 6 * 60 * 60_000;
 // one inbox hook each; a cap keeps agent-token holders from opening many.
 const MAX_INBOXES = 200;
 const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// A hook asks again within 50 s of its last answer, or 15 s after polpo
+// was unreachable: one heard from within this long is still running, and
+// so is its session.
+const HOOK_ALIVE_MS = 2 * 60_000;
 // Every sender skips the hold: the host trusts whoever holds the gateway key.
 const ANY_SENDER = '*';
 
@@ -158,6 +162,11 @@ class SessionMessages extends EventEmitter {
     // Claude session ids whose inbox hook has checked in: the hook is
     // installed for them, so a message can reach them at a turn's end.
     this.hookSeen = new Set();
+    // Claude session id -> when its hook last asked or stopped asking.
+    this.hookHeard = new Map();
+    // Finds a Claude session polpo has not discovered yet by its id (set
+    // by the server): a hook asking for it shows it is open.
+    this.discover = null;
     // messageId -> record, oldest first.
     this.messages = new Map();
 
@@ -498,11 +507,19 @@ class SessionMessages extends EventEmitter {
   openInbox(sessionId, send, close) {
     if (!this.desk) return fail('desk_messages_not_enabled', 'This host does not deliver messages to VSCode or terminal sessions (POLPO_GATEWAY_MESSAGES_DESK=1).');
     if (typeof sessionId !== 'string' || !SESSION_ID_RE.test(sessionId)) return fail('invalid_session_id', 'Not a Claude session id.');
-    const inst = this._deskInstance(sessionId);
-    if (!inst) return fail('not_a_desk_session', 'No Claude session polpo only watches has this id.');
     const prev = this.inboxes.get(sessionId);
     if (!prev && this.inboxes.size >= MAX_INBOXES) return fail('too_many_inboxes', 'Too many inbox hooks are waiting.');
+    let inst = this._deskInstance(sessionId);
+    // A session resumed after a quiet spell has written nothing polpo saw
+    // yet: its hook asking is the sign it is open, so polpo looks for its
+    // transcript now.
+    if (!inst && typeof this.discover === 'function') {
+      try { this.discover(sessionId); } catch { /* not found */ }
+      inst = this._deskInstance(sessionId);
+    }
+    if (!inst) return fail('not_a_desk_session', 'No Claude session polpo only watches has this id.');
     this.hookSeen.add(sessionId);
+    this._heard(sessionId);
     if (prev) {
       this.inboxes.delete(sessionId);
       prev.close('superseded');
@@ -510,8 +527,45 @@ class SessionMessages extends EventEmitter {
     const box = { send, close };
     this.inboxes.set(sessionId, box);
     this._deliver(inst.id);
-    const release = () => { if (this.inboxes.get(sessionId) === box) this.inboxes.delete(sessionId); };
+    const release = () => {
+      if (this.inboxes.get(sessionId) !== box) return;
+      this.inboxes.delete(sessionId);
+      this._heard(sessionId);
+    };
     return { ok: true, release };
+  }
+
+  _heard(sessionId) {
+    this.hookHeard.delete(sessionId);
+    this.hookHeard.set(sessionId, this.now());
+    // Oldest first: forget the ones long gone.
+    for (const [id, at] of this.hookHeard) {
+      if (this.hookHeard.size <= MAX_INBOXES && this.now() - at <= HOOK_ALIVE_MS) break;
+      if (this.inboxes.has(id)) continue;
+      this.hookHeard.delete(id);
+    }
+  }
+
+  /**
+   * Is this session's hook running: waiting now, or heard from moments
+   * ago between two waits? A desk session whose transcript is quiet stays
+   * known to polpo while it is.
+   */
+  hookAlive(sessionId) {
+    if (this.inboxes.has(sessionId)) return true;
+    const at = this.hookHeard.get(sessionId);
+    return at !== undefined && this.now() - at <= HOOK_ALIVE_MS;
+  }
+
+  /**
+   * For a desk session, whether its hook is waiting right now, so a message
+   * would reach it at once rather than at the end of its next turn; null
+   * for any other session.
+   * @returns {?boolean}
+   */
+  inboxWaiting(inst) {
+    if (!this.desk || !inst || inst.canReceivePrompts !== false || !isClaude(inst) || !inst.sessionId) return null;
+    return this.inboxes.has(inst.sessionId);
   }
 
   _deskInstance(sessionId) {
@@ -651,6 +705,7 @@ module.exports = {
   REPLY_WAIT_MS,
   MAX_INBOXES,
   SESSION_ID_RE,
+  HOOK_ALIVE_MS,
   ANY_SENDER,
   SENDER_KINDS,
   FOR_KINDS,

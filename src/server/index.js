@@ -538,7 +538,9 @@ function createServer(options = {}) {
     hostGuard,
     extraServers: loopbackServer ? [loopbackServer] : [],
     browserGuard,
+    keepDeskSession: sessionMessages && sessionMessages.desk ? (id) => sessionMessages.hookAlive(id) : null,
   });
+  if (sessionMessages && sessionMessages.desk) sessionMessages.discover = (id) => wss.adoptClaudeSession(id);
 
   // Campaign changes reach the dashboard live; a new decision also goes
   // to the phone as a push notification.

@@ -639,31 +639,31 @@ function printHooks() {
   console.log(`  "command": "POLPO_APPROVE=1 node ${path.join(hooksDir, 'pre-tool-use.js')}"\n`);
 
   console.log('  To let messages from other agents reach the Claude sessions you run in VSCode or a terminal');
-  console.log('  (POLPO_GATEWAY_MESSAGES=1 and POLPO_GATEWAY_MESSAGES_DESK=1), add this Stop hook as well:\n');
+  console.log('  (POLPO_GATEWAY_MESSAGES=1 and POLPO_GATEWAY_MESSAGES_DESK=1), add these SessionStart and Stop hooks as well:\n');
   console.log(JSON.stringify(deskInboxHook(hooksDir), null, 2));
-  console.log('\n  It waits in the background after each turn and wakes the session when polpo hands it a message.\n');
+  console.log('\n  It waits in the background when a session opens and after each turn, and wakes the session when polpo hands it a message.\n');
 }
 
-/** The Stop hook that delivers messages to desk sessions (src/hooks/desk-inbox.sh). */
+/** The hooks that deliver messages to desk sessions (src/hooks/desk-inbox.sh). */
 function deskInboxHook(hooksDir) {
   const path = require('path');
-  return {
-    hooks: {
-      Stop: [
+  const entry = () => [
+    {
+      hooks: [
         {
-          hooks: [
-            {
-              type: 'command',
-              command: path.join(hooksDir, 'desk-inbox.sh'),
-              asyncRewake: true,
-              // The script stops waiting at 3500 s, under this limit.
-              timeout: 3600,
-            },
-          ],
+          type: 'command',
+          command: path.join(hooksDir, 'desk-inbox.sh'),
+          asyncRewake: true,
+          // The script stops waiting at 3500 s, under this limit.
+          timeout: 3600,
         },
       ],
     },
-  };
+  ];
+  // Stop: after each turn. SessionStart: as soon as a session opens or is
+  // resumed, so a reloaded VSCode window takes messages before its next
+  // turn.
+  return { hooks: { SessionStart: entry(), Stop: entry() } };
 }
 
 // ---- `polpo profile` ----

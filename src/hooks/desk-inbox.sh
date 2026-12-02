@@ -34,6 +34,36 @@ polpo_up() {
   [ -n "$pid" ] && [ -n "$port" ] && kill -0 "$pid" 2>/dev/null
 }
 
+# The Claude session that started this hook. Should it go away (window
+# closed, process killed) while the hook runs on, the hook must not take
+# its messages: polpo would count them delivered to a session that never
+# saw them. A hook whose parent has gone is handed to another process.
+parent=$PPID
+session_up() {
+  if command -v ps >/dev/null 2>&1; then
+    [ "$(ps -o ppid= -p $$ 2>/dev/null | tr -d ' ')" = "$parent" ]
+  else
+    kill -0 "$parent" 2>/dev/null
+  fi
+}
+
+# A one-shot run (claude -p "...") takes a single turn and then waits for
+# this hook before it exits: it never takes a message, and must not be held
+# up. A print run fed stream-json on stdin (an SDK app) takes more turns.
+one_shot() {
+  if [ -r "/proc/$parent/cmdline" ]; then
+    args=$(tr '\0' '\n' < "/proc/$parent/cmdline")
+  else
+    args=$(ps -o args= -p "$parent" 2>/dev/null | tr ' ' '\n')
+  fi
+  printf '%s\n' "$args" | awk '
+    $0 == "-p" || $0 == "--print" { print_mode = 1 }
+    ($0 == "stream-json" && prev == "--input-format") || $0 == "--input-format=stream-json" { fed = 1 }
+    { prev = $0 }
+    END { exit !(print_mode && !fed) }'
+}
+one_shot && exit 0
+
 # Stay under the hook's "timeout" (see polpo hooks).
 deadline=$(( $(date +%s) + ${POLPO_INBOX_WAIT_SECONDS:-3500} ))
 retry="${POLPO_INBOX_RETRY_SECONDS:-15}"
@@ -41,6 +71,7 @@ body=$(mktemp) || exit 0
 trap 'rm -f "$body"' EXIT
 
 while [ "$(date +%s)" -lt "$deadline" ]; do
+  session_up || exit 0
   if ! polpo_up; then
     sleep "$retry"  # polpo stopped or restarting: wait for it, send nothing
     continue

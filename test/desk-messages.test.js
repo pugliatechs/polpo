@@ -13,7 +13,7 @@ const { SessionController, deskPermissionModeIn } = require('../src/server/sessi
 const { createApiRouter } = require('../src/server/api');
 const { createGatewayRouter } = require('../src/server/gateway');
 const {
-  SessionMessages, parseAutoDeliverSenders, MAX_INBOXES,
+  SessionMessages, parseAutoDeliverSenders, MAX_INBOXES, HOOK_ALIVE_MS,
 } = require('../src/server/session-messages');
 
 /**
@@ -263,6 +263,79 @@ describe('desk sessions: messages through the inbox hook', () => {
     assert.equal(t.sm.refusal(inst).error, 'bypass_session');
   });
 
+  it('says whether a hook waits now, and keeps a session whose hook runs', () => {
+    const inst = t.im.get('vs-1');
+    assert.equal(t.sm.inboxWaiting(inst), false);
+    assert.equal(t.sm.hookAlive(SID), false);
+    const h = hook();
+    const { release } = t.sm.openInbox(SID, h.send, h.close);
+    assert.equal(t.sm.inboxWaiting(inst), true);
+    assert.equal(t.sm.hookAlive(SID), true);
+    // Between two waits the hook is still running, counted from when the
+    // last wait ended.
+    t.clock.t += 50_000;
+    release();
+    assert.equal(t.sm.inboxWaiting(inst), false);
+    t.clock.t += HOOK_ALIVE_MS;
+    assert.equal(t.sm.hookAlive(SID), true);
+    t.clock.t += 1;
+    assert.equal(t.sm.hookAlive(SID), false, 'gone once it has not asked for a while');
+    // Not a desk session: no answer.
+    t.im.register({ id: 'driven-1', name: 'Driven', cwd: '/home/u/app' });
+    assert.equal(t.sm.inboxWaiting(t.im.get('driven-1')), null);
+    assert.equal(t.sm.inboxWaiting(null), null);
+    const off = new SessionMessages({ instanceManager: t.im, sweep: false });
+    try { assert.equal(off.inboxWaiting(inst), null); } finally { off.stop(); }
+  });
+
+  it('forgets hooks long gone, and never one that is waiting', () => {
+    const waiting = '00000000-0000-0000-0000-000000000001';
+    t.im.register({ id: 'vs-w', type: 'vscode', sessionId: waiting, canReceivePrompts: false });
+    t.sm.openInbox(waiting, () => true, () => {});
+    for (let i = 0; i < 5; i++) {
+      const sid = '00000000-0000-0000-0001-' + String(i).padStart(12, '0');
+      t.im.register({ id: 'vs-g' + i, type: 'vscode', sessionId: sid, canReceivePrompts: false });
+      t.sm.openInbox(sid, () => true, () => {}).release();
+    }
+    t.clock.t += HOOK_ALIVE_MS + 1;
+    t.sm.openInbox(SID, () => true, () => {});
+    assert.deepEqual([...t.sm.hookHeard.keys()].sort(), [waiting, SID].sort());
+    assert.equal(t.sm.hookAlive(waiting), true);
+  });
+
+  it('looks for a session it has not discovered when its hook asks', () => {
+    const found = [];
+    t.sm.discover = (sid) => {
+      found.push(sid);
+      if (sid === SID2) {
+        t.im.register({ id: 'vs-2', type: 'vscode', sessionId: SID2, canReceivePrompts: false, agentType: 'claude' });
+        t.im.get('vs-2').transcriptPath = transcriptWith('default');
+        t.im.updateStatus('vs-2', 'idle');
+      }
+      return sid === SID2;
+    };
+    // Known already: no search.
+    const h = hook();
+    assert.equal(t.sm.openInbox(SID, h.send, h.close).ok, true);
+    assert.deepEqual(found, []);
+    // A resumed session polpo has not seen: found, and takes messages.
+    const h2 = hook();
+    assert.equal(t.sm.openInbox(SID2, h2.send, h2.close).ok, true);
+    assert.deepEqual(found, [SID2]);
+    const { message } = t.sm.submit('vs-2', { from: SENDER, text: 'after the reload', client: 'c' });
+    t.sm.decide(message.messageId, 'accept');
+    assert.match(h2.got[0], /after the reload/);
+    // Nowhere to be found, or the search fails: refused as before.
+    const nowhere = '9c1e7a52-0000-4000-8000-000000000000';
+    assert.equal(t.sm.openInbox(nowhere, h.send, h.close).error, 'not_a_desk_session');
+    t.sm.discover = () => { throw new Error('boom'); };
+    assert.equal(t.sm.openInbox(nowhere, h.send, h.close).error, 'not_a_desk_session');
+    // A bad id is never searched for.
+    t.sm.discover = (sid) => { found.push(sid); };
+    assert.equal(t.sm.openInbox('../../etc', h.send, h.close).error, 'invalid_session_id');
+    assert.deepEqual(found, [SID2, nowhere]);
+  });
+
   it('caps the hooks waiting at once', () => {
     for (let i = 0; i < MAX_INBOXES; i++) {
       const sid = '00000000-0000-0000-0000-' + String(i).padStart(12, '0');
@@ -375,10 +448,13 @@ describe('the gateway shows which sessions take messages', () => {
       let list = (await get('/instances')).instances;
       assert.equal(list.find((i) => i.instanceId === 'driven-1').takesMessages, true);
       assert.equal(list.find((i) => i.instanceId === 'vs-1').takesMessages, false, 'no hook yet');
+      assert.equal(list.find((i) => i.instanceId === 'vs-1').inboxWaiting, false);
+      assert.equal('inboxWaiting' in list.find((i) => i.instanceId === 'driven-1'), false, 'only for desk sessions');
       t.sm.openInbox(SID, () => true, () => {});
       list = (await get('/instances')).instances;
       assert.equal(list.find((i) => i.instanceId === 'vs-1').takesMessages, true);
       assert.equal((await get('/instances/vs-1')).takesMessages, true);
+      assert.equal((await get('/instances/vs-1')).inboxWaiting, true);
       const r = await fetch(base + '/instances/vs-1/messages', {
         method: 'POST', headers: { Authorization: 'Bearer ' + KEY, 'Content-Type': 'application/json' },
         body: JSON.stringify({ from: SENDER, text: 'hi' }),
@@ -484,6 +560,62 @@ describe('the inbox hook script (src/hooks/desk-inbox.sh)', () => {
     assert.match(out.stderr, /from the new polpo/);
     assert.equal(seen.length, 1);
     assert.equal(seen[0].auth, 'Bearer new-token');
+  });
+
+  it('stops once the session that started it is gone, and takes none of its messages', async () => {
+    // Its Claude process killed: the hook runs on under another parent and
+    // must not keep the session's inbox.
+    server.removeAllListeners('request');
+    server.on('request', (req, res) => {
+      seen.push({ url: req.url, auth: req.headers.authorization || null });
+      res.writeHead(204);
+      res.end();
+    });
+    const input = path.join(dir, 'stop-input.json');
+    const pidFile = path.join(dir, 'hook.pid');
+    fs.writeFileSync(input, STOP_INPUT);
+    const parent = spawn('sh', ['-c', '"$0" < "$1" & echo $! > "$2"; sleep 0.5', SCRIPT, input, pidFile], {
+      env: { PATH: process.env.PATH, HOME: dir, POLPO_SERVER_INFO: path.join(dir, 'server.json') },
+      stdio: 'ignore',
+    });
+    await new Promise((resolve) => parent.on('exit', resolve));
+    const hookPid = Number(fs.readFileSync(pidFile, 'utf8'));
+    assert.ok(seen.length > 0, 'it waited while the session was there');
+    const alive = () => { try { process.kill(hookPid, 0); return true; } catch { return false; } };
+    try {
+      for (let i = 0; i < 100 && alive(); i++) await new Promise((r) => setTimeout(r, 20));
+      assert.equal(alive(), false, 'the hook ended with its session');
+      const asked = seen.length;
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(seen.length, asked, 'and asks polpo nothing more');
+    } finally {
+      if (alive()) process.kill(hookPid, 'SIGKILL');
+    }
+  });
+
+  it('stays out of a one-shot print run, which never takes a message', async () => {
+    // claude -p waits for its hooks before it exits: the hook must end at
+    // once. The parent here is a shell whose arguments carry the flags.
+    const input = path.join(dir, 'stop-input.json');
+    fs.writeFileSync(input, STOP_INPUT);
+    const runUnder = (flags) => new Promise((resolve) => {
+      const child = spawn('sh', ['-c', '"$0" < "$1"; echo "rc=$?"', SCRIPT, input, ...flags], {
+        env: { PATH: process.env.PATH, HOME: dir, POLPO_SERVER_INFO: path.join(dir, 'server.json') },
+      });
+      let out = '';
+      child.stdout.on('data', (d) => { out += d; });
+      child.on('close', () => resolve(out.trim()));
+    });
+    for (const flags of [['-p', 'hi'], ['--print', 'hi'], ['-p', '--output-format', 'stream-json'], ['-p', '--input-format', 'text']]) {
+      assert.equal(await runUnder(flags), 'rc=0', flags.join(' '));
+    }
+    assert.equal(seen.length, 0, 'never asked polpo');
+    // Fed stream-json (an SDK app), or not printing at all: it waits.
+    for (const flags of [['-p', '--input-format', 'stream-json'], ['--print', '--input-format=stream-json'], ['--resume', 'x'], ['--input-format', 'stream-json', '--output-format', 'stream-json']]) {
+      replies.push({ status: 200, type: 'text/plain', body: 'polpo relays a message' });
+      assert.equal(await runUnder(flags), 'rc=2', flags.join(' '));
+    }
+    assert.equal(seen.length, 4);
   });
 
   it('stops quietly when the session takes nothing, or polpo says no', async () => {

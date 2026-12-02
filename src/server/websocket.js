@@ -282,7 +282,8 @@ function setupWebSocket(server, instanceManager, getAuthState, pushManager, outb
   }
 
   // --- Auto-discovery: scan for active JSONL sessions ---
-  const scanner = new SessionScanner();
+  // A desk session whose inbox hook is running stays, however quiet.
+  const scanner = new SessionScanner({ keepAlive: opts.keepDeskSession || null });
 
   scanner.on('session:discovered', (data) => {
     const { sessionId, transcriptPath, cwd, projectName, firstPrompt } = data;
@@ -576,6 +577,7 @@ function setupWebSocket(server, instanceManager, getAuthState, pushManager, outb
 
   // Expose scanners for cleanup
   wss.scanner = scanner;
+  wss.adoptClaudeSession = (sessionId) => scanner.adopt(sessionId);
   wss.codexScanner = codexScanner;
   wss.geminiScanner = geminiScanner;
   wss.opencodeScanner = opencodeScanner;

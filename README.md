@@ -596,7 +596,7 @@ Add the output to `~/.claude/settings.json`. The bridge daemon auto-discovers th
 
 > **Note**: Claude Code runs the hooks in `~/.claude/settings.json` in the terminal and in the VS Code extension alike. Auto-discovery syncs the conversation of either without hooks.
 
-`polpo hooks` also prints the inbox hook, a `Stop` hook that lets messages from other agents reach the Claude sessions you run in VSCode or a terminal (`POLPO_GATEWAY_MESSAGES=1` and `POLPO_GATEWAY_MESSAGES_DESK=1`; see "Messages" in [docs/gateway.md](docs/gateway.md)).
+`polpo hooks` also prints the inbox hook, for `SessionStart` and `Stop`, that lets messages from other agents reach the Claude sessions you run in VSCode or a terminal (`POLPO_GATEWAY_MESSAGES=1` and `POLPO_GATEWAY_MESSAGES_DESK=1`; see "Messages" in [docs/gateway.md](docs/gateway.md)).
 
 ### Phone Takeover
 
