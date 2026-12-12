@@ -798,6 +798,7 @@ Connect to `ws://<host>:<port>?role=agent&instanceId=<id>` as an agent, sending 
 | `POLPO_TOKEN` | (none) | Auth token for agents/bridges |
 | `POLPO_NAME` | auto from directory | Display name for the instance |
 | `POLPO_APPROVE` | `0` | Set to `1` for phone approval (hooks only) |
+| `POLPO_BRIDGE_DIR` | `$XDG_RUNTIME_DIR/polpo`, else `~/.config/polpo/bridges` | Where the hooks' bridges keep their sockets, state and logs; it must be your own directory, and polpo makes it private (`0700`). A socket path must fit in 103 bytes, so keep it short |
 | `POLPO_TIMEOUT` | `300000` | Approval timeout in ms (default 5 min) |
 | `POLPO_MIND` | `0` | Set to `1` to enable the Alien Mind (experimental) |
 | `POLPO_MIND_POLICY` | `balanced` | Mind autonomy level: `conservative` \| `balanced` \| `autonomous` |

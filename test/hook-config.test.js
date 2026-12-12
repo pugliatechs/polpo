@@ -10,7 +10,7 @@ const { spawn } = require('child_process');
 
 const { monitorHooks, deskInboxHook } = require('../src/hooks/config');
 const { denyDecision, toolResultText } = require('../src/hooks/protocol');
-const { getSocketPath } = require('../src/hooks/client');
+const { getSocketPath, bridgeDir } = require('../src/hooks/client');
 
 const HOOKS_DIR = path.join(__dirname, '..', 'src', 'hooks');
 const NO_MATCHER = new Set(['UserPromptSubmit', 'Stop']);
@@ -96,8 +96,12 @@ describe('hook scripts', () => {
   let received;
   let answer;
 
+  let savedBridgeDir;
+
   before(async () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'polpo-hook-config-'));
+    savedBridgeDir = process.env.POLPO_BRIDGE_DIR;
+    process.env.POLPO_BRIDGE_DIR = path.join(dir, 'bridges');
     received = [];
     server = net.createServer((sock) => {
       let buf = '';
@@ -122,6 +126,8 @@ describe('hook scripts', () => {
   after(async () => {
     await new Promise((resolve) => server.close(resolve));
     try { fs.unlinkSync(getSocketPath(dir)); } catch {}
+    if (savedBridgeDir === undefined) delete process.env.POLPO_BRIDGE_DIR;
+    else process.env.POLPO_BRIDGE_DIR = savedBridgeDir;
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
@@ -174,5 +180,89 @@ describe('hook scripts', () => {
     }, { POLPO_APPROVE: '1' });
     assert.equal(code, 0);
     assert.equal(stdout, '');
+  });
+});
+
+describe('bridge directory', () => {
+  let root;
+  const saved = {};
+  const KEYS = ['POLPO_BRIDGE_DIR', 'XDG_RUNTIME_DIR', 'HOME'];
+
+  before(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'polpo-bridge-dir-'));
+    for (const k of KEYS) saved[k] = process.env[k];
+  });
+
+  after(() => {
+    for (const k of KEYS) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  function env(vars) {
+    for (const k of KEYS) delete process.env[k];
+    Object.assign(process.env, vars);
+  }
+
+  const mode = (p) => fs.statSync(p).mode & 0o777;
+
+  it('uses $XDG_RUNTIME_DIR/polpo and makes it private', () => {
+    const runtime = path.join(root, 'run');
+    fs.mkdirSync(runtime);
+    env({ XDG_RUNTIME_DIR: runtime, HOME: path.join(root, 'home') });
+    assert.equal(bridgeDir(), path.join(runtime, 'polpo'));
+    assert.equal(mode(path.join(runtime, 'polpo')), 0o700);
+    assert.equal(path.dirname(getSocketPath('/some/project')), path.join(runtime, 'polpo'));
+    assert.match(path.basename(getSocketPath('/some/project')), /^polpo-[0-9a-f]{12}\.sock$/);
+  });
+
+  it('falls back to ~/.config/polpo/bridges without a usable runtime directory', () => {
+    const home = path.join(root, 'home2');
+    env({ XDG_RUNTIME_DIR: path.join(root, 'missing'), HOME: home });
+    assert.equal(bridgeDir(), path.join(home, '.config', 'polpo', 'bridges'));
+    assert.ok(!fs.existsSync(path.join(root, 'missing')), 'a missing runtime directory is not created');
+    env({ HOME: home });
+    assert.equal(bridgeDir(), path.join(home, '.config', 'polpo', 'bridges'));
+  });
+
+  it('honours POLPO_BRIDGE_DIR and closes it to other accounts', () => {
+    const own = path.join(root, 'own');
+    fs.mkdirSync(own, { mode: 0o755 });
+    fs.chmodSync(own, 0o777);
+    env({ POLPO_BRIDGE_DIR: own, XDG_RUNTIME_DIR: root });
+    assert.equal(bridgeDir(), own);
+    assert.equal(mode(own), 0o700);
+  });
+
+  it('refuses a symlink in place of the directory', () => {
+    const real = path.join(root, 'real');
+    const link = path.join(root, 'link');
+    fs.mkdirSync(real);
+    fs.symlinkSync(real, link);
+    env({ POLPO_BRIDGE_DIR: link });
+    assert.throws(() => bridgeDir(), /not a directory/);
+    assert.throws(() => getSocketPath('/x'), /not a directory/);
+  });
+
+  it('refuses a directory another account owns', { skip: typeof process.getuid !== 'function' || process.getuid() === 0 }, () => {
+    // / is root's: a non-root test run cannot own it.
+    env({ POLPO_BRIDGE_DIR: '/' });
+    assert.throws(() => bridgeDir(), /belongs to another account/);
+  });
+
+  it('refuses a socket path too long for a Unix socket, naming the fix', () => {
+    const deep = path.join(root, 'd'.repeat(110 - root.length > 0 ? 110 - root.length : 1));
+    env({ POLPO_BRIDGE_DIR: deep });
+    assert.throws(() => getSocketPath('/x'), /longer than 103 bytes; set POLPO_BRIDGE_DIR/);
+  });
+
+  it('keeps no hook file in a shared temporary directory', () => {
+    for (const f of fs.readdirSync(HOOKS_DIR).filter((n) => n.endsWith('.js'))) {
+      const src = fs.readFileSync(path.join(HOOKS_DIR, f), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+      assert.ok(!src.includes("'/tmp"), `${f} names /tmp`);
+      assert.ok(!src.includes('`/tmp'), `${f} names /tmp`);
+    }
   });
 });
