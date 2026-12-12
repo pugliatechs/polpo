@@ -7,6 +7,11 @@ const { execFile } = require('child_process');
 const { scanSessions, loadHistory, resolveSessionCwd } = require('./sessions');
 const { createAgent } = require('../agent/agent-factory');
 const { SessionController } = require('./session-control');
+const { PendingApprovals, DEFAULT_HOLD_MS } = require('./approvals');
+const { MESSAGE_ID_RE } = require('./session-messages');
+const { CHROME_PREFIX, GRANT_TOOL } = require('./browser-guard');
+const { readScreenshot } = require('./browser-screenshot');
+const { campaignErrorStatus } = require('../campaign');
 const {
   UPLOAD_DIR,
   DASHBOARD_MAX_UPLOAD_SIZE,
@@ -22,6 +27,9 @@ const log = makeLogger('api');
 const skillsLog = makeLogger('api:skills');
 
 const MAX_UPLOAD_SIZE = DASHBOARD_MAX_UPLOAD_SIZE; // back-compat local alias
+// How much of a tool's input a pending approval keeps. The gateway shows
+// less (session-control.js caps it after redacting); this only bounds it.
+const APPROVAL_INPUT_KEEP_CHARS = 8000;
 
 /**
  * Resolve a Gemini filename-derived session ID to the real UUID
@@ -94,7 +102,22 @@ function parseSkillsSearchOutput(stdout) {
 // is unchanged — see src/server/normalize-timestamp.js.
 const { normalizeTimestamp } = require('./normalize-timestamp');
 
-function createApiRouter(instanceManager, getAuthState, pushManager, outboxManager, getTunnelInfo, sessionController) {
+/**
+ * @param {object} [extras]
+ * @param {object} [extras.approvals] - shared PendingApprovals
+ * @param {object} [extras.campaigns] - CampaignManager (enables /api/campaigns)
+ * @param {number} [extras.approvalHoldMs] - see approvals.js
+ * @param {boolean} [extras.gatewayApprovals] - a gateway caller relays the
+ *   approvals of the sessions it drives (POLPO_GATEWAY_APPROVALS=1)
+ * @param {object} [extras.browserGuard] - BrowserGuard of browser sessions
+ * @param {number} [extras.screenshotMaxBytes] - cap on a plan's screenshot
+ * @param {object} [extras.sessionMessages] - SessionMessages (enables /api/messages)
+ */
+// How long one inbox request of a desk session's hook waits (seconds).
+const INBOX_DEFAULT_WAIT_S = 50;
+const INBOX_MAX_WAIT_S = 55;
+
+function createApiRouter(instanceManager, getAuthState, pushManager, outboxManager, getTunnelInfo, sessionController, extras) {
   const router = express.Router();
 
   // Track spawned wrapped agents so we can clean them up
@@ -106,9 +129,52 @@ function createApiRouter(instanceManager, getAuthState, pushManager, outboxManag
     instanceManager, outboxManager, getAuthState, createAgent,
   });
 
-  // Pending permission decisions: instanceId -> { resolve, timeout }
-  // Used by the MCP permission server long-poll endpoint.
-  const pendingDecisions = new Map();
+  // Approvals the MCP permission server is long-polling for. Shared with
+  // campaigns, which carry them to the gateway; a private one otherwise.
+  const ext = extras || {};
+  const approvals = ext.approvals || new PendingApprovals(instanceManager);
+  const campaigns = ext.campaigns || null;
+  // How long a campaign approval's request is held before the permission
+  // server is told to ask again. Shorter in tests.
+  const approvalHoldMs = ext.approvalHoldMs || DEFAULT_HOLD_MS;
+  const gatewayApprovals = ext.gatewayApprovals === true;
+  const browserGuard = ext.browserGuard || null;
+  const sessionMessages = ext.sessionMessages || null;
+  const screenshotMaxBytes = ext.screenshotMaxBytes || undefined;
+
+  /** How long an approval of this instance waits: held when relayed. */
+  function waitOptsFor(inst, campaignId) {
+    const relayed = gatewayApprovals && inst && typeof inst.heldBy === 'string' && inst.heldBy.indexOf('gateway:') === 0;
+    return (campaignId || relayed) ? { expiresMs: null, holdMs: approvalHoldMs } : {};
+  }
+
+  // Browser plan requests waiting on the user: requestId -> { instanceId,
+  // host, minutes }. The grant starts when the user approves, not when
+  // the agent's next poll comes back.
+  const grantRequests = new Map();
+  // Browser calls put to the user: toolUseId -> { instanceId, tabs }. On
+  // approval the guard forgets those tabs' pages; on rejection nothing ran.
+  const browserAsks = new Map();
+  if (browserGuard) {
+    approvals.on('settled', ({ instanceId, toolUseId, decision }) => {
+      const ask = browserAsks.get(toolUseId);
+      if (ask && ask.instanceId === instanceId) {
+        browserAsks.delete(toolUseId);
+        if (decision && decision.behavior === 'allow') browserGuard.committed(instanceId, ask.tabs);
+      }
+      const rec = grantRequests.get(toolUseId);
+      if (!rec || rec.instanceId !== instanceId) return;
+      if (decision && decision.behavior === 'allow') {
+        rec.expiresAt = browserGuard.grant(instanceId, rec.host, rec.minutes);
+        log.info(`browser: grant on ${rec.host} for ${rec.minutes} min approved for ${instanceId}`);
+      }
+      browserGuard.clearPendingPlan(instanceId, toolUseId);
+    });
+    instanceManager.on('instance:disconnected', (inst) => {
+      for (const [id, rec] of grantRequests) if (rec.instanceId === inst.id) grantRequests.delete(id);
+      for (const [id, ask] of browserAsks) if (ask.instanceId === inst.id) browserAsks.delete(id);
+    });
+  }
 
   // Upload a file attachment from the phone
   router.post('/upload', (req, res) => {
@@ -385,23 +451,15 @@ function createApiRouter(instanceManager, getAuthState, pushManager, outboxManag
       return res.status(400).json({ error: 'cwd does not exist' });
     }
 
-    const authState = typeof getAuthState === 'function' ? getAuthState() : null;
-    const authToken = authState && authState.enabled ? authState.token : undefined;
-
     try {
-      const agent = createAgent(type, {
-        name: name || `Session (${path.basename(cwd)})`,
+      const out = await controller.start({
+        agentType: type,
+        name,
         cwd,
-        model: model || undefined,
+        model,
         serverUrl: `ws://127.0.0.1:${req.socket.localPort}`,
-        token: authToken,
       });
-
-      await agent.start();
-
-      controller.track(agent.instanceId, agent);
-
-      res.json({ instanceId: agent.instanceId });
+      res.json({ instanceId: out.instanceId });
     } catch (err) {
       log.error('error:', err);
       res.status(500).json({ error: 'Internal server error' });
@@ -537,12 +595,39 @@ function createApiRouter(instanceManager, getAuthState, pushManager, outboxManag
     const { instanceId, toolUseId, toolName, toolInput } = req.body;
     if (!instanceId) return res.status(400).json({ error: 'instanceId required' });
 
+    // Browser tools: polpo's guard decides first, and auto-approve never
+    // covers them, on a repoll either. A repoll of an approval already put
+    // to the user goes straight back to waiting.
+    const isBrowserTool = typeof toolName === 'string' && toolName.indexOf(CHROME_PREFIX) === 0;
+    let browserAsk = null;
+    if (isBrowserTool && !approvals.isRepoll(instanceId, toolUseId)) {
+      if (!browserGuard || !browserGuard.has(instanceId)) {
+        return res.json({ behavior: 'deny', message: 'Browser tools are not enabled for this session.' });
+      }
+      const verdict = browserGuard.decide(instanceId, toolName, toolInput);
+      if (verdict.verdict === 'allow') return res.json({ behavior: 'allow', updatedInput: toolInput });
+      if (verdict.verdict === 'deny') {
+        log.info(`browser: refused ${toolName.slice(CHROME_PREFIX.length)} on ${instanceId}`);
+        return res.json({ behavior: 'deny', message: verdict.message });
+      }
+      browserAsk = verdict;
+      if (typeof toolUseId === 'string' && toolUseId) browserAsks.set(toolUseId, { instanceId, tabs: verdict.touchedTabs || [] });
+    }
+    // polpo's own grant tool is pre-allowed; if the CLI asks anyway, it
+    // carries its own approval.
+    if (toolName === GRANT_TOOL && browserGuard && browserGuard.has(instanceId)) {
+      return res.json({ behavior: 'allow', updatedInput: toolInput });
+    }
+
     // Auto-approve: return immediately without involving the phone
     // Plans and questions are always shown for review, even with auto-approve on
     const isPlan = toolName === 'ExitPlanMode' || toolName === 'EnterPlanMode';
     const isQuestion = toolName === 'AskUserQuestion';
     const inst = instanceManager.get(instanceId);
-    if (inst && inst.autoApprove && !isPlan && !isQuestion) {
+    // A campaign's approvals always reach you: auto-approve would make it
+    // a bypassed campaign.
+    const campaignId = campaigns ? campaigns.campaignForInstance(instanceId) : null;
+    if (inst && inst.autoApprove && !isPlan && !isQuestion && !campaignId && !isBrowserTool) {
       return res.json({ behavior: 'allow', updatedInput: toolInput });
     }
 
@@ -552,7 +637,10 @@ function createApiRouter(instanceManager, getAuthState, pushManager, outboxManag
     let approvalType = 'tool'; // 'tool' | 'plan' | 'question'
     let planFile = null;
     let questions = null;
-    if (toolName === 'Bash' || toolName === 'bash') {
+    if (browserAsk) {
+      description = browserAsk.description;
+      command = (browserAsk.details || []).join('\n');
+    } else if (toolName === 'Bash' || toolName === 'bash') {
       command = (toolInput && toolInput.command) || '';
       description = command
         ? `Run: ${command.length > 120 ? command.slice(0, 120) + '...' : command}`
@@ -613,88 +701,157 @@ function createApiRouter(instanceManager, getAuthState, pushManager, outboxManag
         : `${questions.length} questions to answer`;
     }
 
-    // Show approval banner on phone
-    instanceManager.setPendingApproval(instanceId, {
-      tool: toolName, description, command, approvalType, questions, planFile,
-    });
+    // A campaign's approval waits for an answer instead of expiring: the
+    // permission server is told to ask again every few minutes.
+    const repoll = approvals.isRepoll(instanceId, toolUseId);
+    if (!repoll) {
+      // Show approval banner on phone
+      instanceManager.setPendingApproval(instanceId, {
+        tool: toolName, description, command, approvalType, questions, planFile,
+        toolUseId: typeof toolUseId === 'string' ? toolUseId : null,
+        // What the gateway shows of the input, cut short here: a Write's
+        // input is a whole file, and this is broadcast to the dashboard.
+        input: toolInput === undefined ? undefined : JSON.stringify(toolInput).slice(0, APPROVAL_INPUT_KEEP_CHARS),
+      });
+    }
+    // A gateway caller relaying approvals to you over a chat app needs
+    // longer than five minutes: its sessions wait like a campaign's.
+    const waitOpts = waitOptsFor(inst, campaignId);
+    approvals.wait(instanceId, { toolUseId, toolInput, approvalType }, waitOpts)
+      .then((decision) => res.json(decision));
+    if (campaignId && !repoll) {
+      campaigns.approvalRequested(campaignId, instanceId, {
+        toolUseId, tool: toolName, description, command, approvalType, questions, toolInput,
+      });
+    }
+  });
 
-    // Cancel any previous pending decision for this instance
-    const existing = pendingDecisions.get(instanceId);
-    if (existing) {
-      clearTimeout(existing.timeout);
-      existing.resolve({ behavior: 'allow', updatedInput: toolInput });
+  // ---- Browser plans (polpo_request_browser_grant) ----
+  //
+  // The agent of a browser session asks the user to approve a plan on one
+  // site, with a screenshot of the filled page. Approved, commits on that
+  // site go through for the minutes granted, counted from the approval.
+  // Held like a relayed approval: it waits for the user however long it
+  // takes, with the permission server asking again every few minutes.
+  const GRANT_REQUEST_RE = /^grant-[a-f0-9]{24}$/;
+  const MAX_PURPOSE_CHARS = 500;
+  const MAX_STEPS = 20;
+  const MAX_STEP_CHARS = 300;
+
+  function grantAnswer(res, rec, decision) {
+    if (decision && decision.retry === true) return res.json({ retry: true });
+    grantRequests.delete(rec.requestId);
+    if (decision && decision.behavior === 'allow' && rec.expiresAt) {
+      return res.json({
+        granted: true,
+        message: 'Granted: commits on ' + rec.host + ' are allowed until ' + new Date(rec.expiresAt).toISOString()
+          + ' (' + rec.minutes + ' minutes from the user\'s approval). Do only the steps you listed. If the page changed '
+          + 'since your screenshot, or the site logged you out, do not commit: take a fresh screenshot and request a new grant.',
+      });
+    }
+    const why = decision && typeof decision.message === 'string' ? decision.message : 'Rejected';
+    return res.json({
+      granted: false,
+      message: 'No grant: ' + why + '. Do not commit anything on ' + rec.host + '. Each commit you still make is put to the user on its own.',
+    });
+  }
+
+  router.post('/browser-grant', async (req, res) => {
+    const b = req.body || {};
+    const refuse = (message) => res.status(400).json({ granted: false, message });
+    if (!browserGuard) return refuse('This host does not run browser sessions.');
+    const instanceId = typeof b.instanceId === 'string' ? b.instanceId : '';
+    const inst = instanceManager.get(instanceId);
+    if (!inst || !browserGuard.has(instanceId)) return refuse('This session has no browser.');
+    const requestId = typeof b.requestId === 'string' && GRANT_REQUEST_RE.test(b.requestId) ? b.requestId : null;
+    if (!requestId) return refuse('Malformed request.');
+    const campaignId = campaigns ? campaigns.campaignForInstance(instanceId) : null;
+
+    // Asking again about the plan already put to the user.
+    const pending = grantRequests.get(requestId);
+    if (pending && pending.instanceId === instanceId) {
+      if (!approvals.isRepoll(instanceId, requestId)) {
+        grantRequests.delete(requestId);
+        return res.json({ granted: false, message: 'The plan is no longer waiting on the user. Do not commit anything; request a new grant.' });
+      }
+      const decision = await approvals.wait(instanceId, { toolUseId: requestId }, waitOptsFor(inst, campaignId));
+      return grantAnswer(res, pending, decision);
     }
 
-    // Wait for phone decision (up to 5 minutes)
-    const promise = new Promise((resolve) => {
-      const timeout = setTimeout(() => {
-        pendingDecisions.delete(instanceId);
-        instanceManager.clearPendingApproval(instanceId);
-        resolve({ behavior: 'deny', message: 'Approval timed out' });
-      }, 5 * 60 * 1000);
+    const purpose = typeof b.purpose === 'string' ? b.purpose.trim() : '';
+    if (!purpose || purpose.length > MAX_PURPOSE_CHARS) return refuse('purpose is one or two sentences, at most ' + MAX_PURPOSE_CHARS + ' characters.');
+    const steps = Array.isArray(b.steps) ? b.steps.map((x) => (typeof x === 'string' ? x.trim() : '')) : null;
+    if (!steps || !steps.length || steps.length > MAX_STEPS || steps.some((x) => !x || x.length > MAX_STEP_CHARS)) {
+      return refuse('steps lists 1 to ' + MAX_STEPS + ' commits, each at most ' + MAX_STEP_CHARS + ' characters.');
+    }
+    const check = browserGuard.checkGrantRequest(instanceId, b.site, b.minutes);
+    if (!check.ok) return res.json({ granted: false, message: check.message });
+    const shot = readScreenshot(b.screenshotPath, { maxBytes: screenshotMaxBytes });
+    if (!shot.ok) return refuse(shot.message);
 
-      pendingDecisions.set(instanceId, { resolve, timeout, toolInput });
+    const rec = { requestId, instanceId, host: check.host, minutes: check.minutes, expiresAt: null };
+    grantRequests.set(requestId, rec);
+    browserGuard.setPendingPlan(instanceId, { toolUseId: requestId, buffer: shot.buffer, mime: shot.mime });
+    instanceManager.setPendingApproval(instanceId, {
+      tool: 'polpo_request_browser_grant',
+      description: 'Browser plan on ' + check.host + ': ' + purpose,
+      command: steps.map((x, i) => (i + 1) + '. ' + x).join('\n') + '\nFor ' + check.minutes + ' minutes from your approval.',
+      approvalType: 'browser_plan',
+      toolUseId: requestId,
+      browserPlan: { site: check.host, minutes: check.minutes, purpose, steps, screenshot: true },
     });
+    log.info(`browser: plan on ${check.host} for ${check.minutes} min put to the user for ${instanceId}`);
+    const decision = await approvals.wait(instanceId, { toolUseId: requestId, toolInput: { site: check.host }, approvalType: 'browser_plan' },
+      waitOptsFor(inst, campaignId));
+    return grantAnswer(res, rec, decision);
+  });
 
-    promise.then((decision) => res.json(decision));
+  // The screenshot of the browser plan an instance is waiting on.
+  router.get('/instances/:id/approval/screenshot', (req, res) => {
+    const id = req.params.id;
+    const plan = browserGuard ? browserGuard.pendingPlan(id) : null;
+    const pending = approvals.current(id);
+    if (!plan || !pending || pending.toolUseId !== plan.toolUseId) return res.status(404).json({ error: 'no_pending_screenshot' });
+    res.set('Content-Type', plan.mime);
+    res.set('Cache-Control', 'no-store');
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('Content-Disposition', 'inline');
+    res.send(plan.buffer);
   });
 
   // Approve pending action
   router.post('/instances/:id/approve', (req, res) => {
     const id = req.params.id;
-    const pending = pendingDecisions.get(id);
-    if (pending) {
-      clearTimeout(pending.timeout);
-      pendingDecisions.delete(id);
+    if (approvals.approve(id, { channel: 'dashboard' })) return res.json({ ok: true });
+    // Fallback: try sending via WebSocket (hook-based approval)
+    const sent = instanceManager.sendToAgent(id, { type: 'approve' });
+    if (sent) {
       instanceManager.clearPendingApproval(id);
-      pending.resolve({ behavior: 'allow', updatedInput: pending.toolInput });
       res.json({ ok: true });
     } else {
-      // Fallback: try sending via WebSocket (hook-based approval)
-      const sent = instanceManager.sendToAgent(id, { type: 'approve' });
-      if (sent) {
-        instanceManager.clearPendingApproval(id);
-        res.json({ ok: true });
-      } else {
-        res.status(502).json({ error: 'No pending approval' });
-      }
+      res.status(502).json({ error: 'No pending approval' });
     }
   });
 
   // Reject pending action
   router.post('/instances/:id/reject', (req, res) => {
     const id = req.params.id;
-    const pending = pendingDecisions.get(id);
-    if (pending) {
-      clearTimeout(pending.timeout);
-      pendingDecisions.delete(id);
+    if (approvals.reject(id, 'Rejected via Polpo', { channel: 'dashboard' })) return res.json({ ok: true });
+    const sent = instanceManager.sendToAgent(id, { type: 'reject' });
+    if (sent) {
       instanceManager.clearPendingApproval(id);
-      pending.resolve({ behavior: 'deny', message: 'Rejected via Polpo' });
       res.json({ ok: true });
     } else {
-      const sent = instanceManager.sendToAgent(id, { type: 'reject' });
-      if (sent) {
-        instanceManager.clearPendingApproval(id);
-        res.json({ ok: true });
-      } else {
-        res.status(502).json({ error: 'No pending approval' });
-      }
+      res.status(502).json({ error: 'No pending approval' });
     }
   });
 
   // Answer questions (AskUserQuestion)
   router.post('/instances/:id/answer', (req, res) => {
     const id = req.params.id;
-    const pending = pendingDecisions.get(id);
-    if (!pending) return res.status(502).json({ error: 'No pending question' });
-
-    clearTimeout(pending.timeout);
-    pendingDecisions.delete(id);
-    instanceManager.clearPendingApproval(id);
-
-    // Merge answers into the tool input
-    const updatedInput = { ...pending.toolInput, answers: req.body.answers || {} };
-    pending.resolve({ behavior: 'allow', updatedInput });
+    if (!approvals.answer(id, req.body.answers || {}, { channel: 'dashboard' })) {
+      return res.status(502).json({ error: 'No pending question' });
+    }
     res.json({ ok: true });
   });
 
@@ -710,16 +867,11 @@ function createApiRouter(instanceManager, getAuthState, pushManager, outboxManag
     // If enabling and there's a pending decision, approve it now
     // (but not plans or questions - those always need explicit review)
     if (value) {
-      const pending = pendingDecisions.get(id);
+      const pending = approvals.current(id);
       if (pending) {
         const approval = inst.pendingApproval;
         const isProtected = approval && (approval.approvalType === 'plan' || approval.approvalType === 'question');
-        if (!isProtected) {
-          clearTimeout(pending.timeout);
-          pendingDecisions.delete(id);
-          instanceManager.clearPendingApproval(id);
-          pending.resolve({ behavior: 'allow', updatedInput: pending.toolInput });
-        }
+        if (!isProtected) approvals.approve(id, { channel: 'dashboard', auto: true });
       }
     }
 
@@ -1209,7 +1361,7 @@ function createApiRouter(instanceManager, getAuthState, pushManager, outboxManag
     const sessions = allInstances.map(function (inst) {
       return {
         id: inst.id,
-        name: inst.firstPrompt ? inst.firstPrompt.slice(0, 60) : inst.name,
+        name: inst.title || (inst.firstPrompt ? inst.firstPrompt.slice(0, 60) : inst.name),
         project: inst.project,
         status: inst.status,
         agentType: inst.agentType,
@@ -1243,6 +1395,184 @@ function createApiRouter(instanceManager, getAuthState, pushManager, outboxManag
       },
       sessions: sessions,
     });
+  });
+
+  // ----- Campaigns (docs/campaigns.md) -----
+  //
+  // The dashboard and the phone answer as you: no relay attestation, the
+  // channel is 'dashboard'.
+
+  function campaignOr404(req, res) {
+    if (!campaigns) {
+      res.status(503).json({ error: 'campaigns_not_enabled' });
+      return null;
+    }
+    const c = campaigns.get(req.params.id);
+    if (!c) {
+      res.status(404).json({ error: 'campaign_not_found' });
+      return null;
+    }
+    return c;
+  }
+
+  function sendCampaignFailure(res, out) {
+    const body = { error: out.error, message: out.message };
+    for (const k of ['errors', 'decided', 'reason', 'hash', 'status']) {
+      if (out[k] !== undefined) body[k] = out[k];
+    }
+    return res.status(campaignErrorStatus(out.error)).json(body);
+  }
+
+  // ---- Messages from other agents (docs/gateway.md, "Messages") ----
+  // Only here, behind the dashboard's login, are they let through: the
+  // gateway caller that sent one never decides on it.
+
+  router.get('/messages', (req, res) => {
+    if (!sessionMessages) return res.json({ enabled: false, messages: [], delivered: [] });
+    res.json({ enabled: true, messages: sessionMessages.held(), delivered: sessionMessages.deliveredFrames() });
+  });
+
+  // GET /api/messages/inbox/:sessionId?wait=<seconds>: the inbox hook of a
+  // Claude session open in VSCode or a terminal waits here for messages
+  // (src/hooks/desk-inbox.sh). 200 with the framed text to wake the session
+  // with, 204 when nothing came within the wait (the hook asks again), 409
+  // when a newer hook of the same session took over, other errors when
+  // this session takes no messages (the hook stops).
+  router.get('/messages/inbox/:sessionId', (req, res) => {
+    if (!sessionMessages) return res.status(503).json({ error: 'messages_not_enabled' });
+    const waitRaw = Number(req.query.wait);
+    const waitMs = (Number.isFinite(waitRaw) ? Math.min(Math.max(Math.floor(waitRaw), 0), INBOX_MAX_WAIT_S) : INBOX_DEFAULT_WAIT_S) * 1000;
+    let done = false;
+    let timer = null;
+    let release = null;
+    const finish = (fn) => {
+      if (done) return false;
+      done = true;
+      clearTimeout(timer);
+      if (release) release();
+      fn();
+      return true;
+    };
+    const send = (text) => {
+      if (done || res.writableEnded || req.socket.destroyed) return false;
+      return finish(() => res.status(200).type('text/plain; charset=utf-8').set('Cache-Control', 'no-store').send(text));
+    };
+    // Superseded: a newer hook of the session waits now, this one stops.
+    // Shutting down: drop the connection, so the hook tries again until
+    // polpo is back instead of stopping.
+    const close = (reason) => finish(() => {
+      if (reason === 'shutting_down') req.socket.destroy();
+      else res.status(409).json({ error: reason });
+    });
+    const out = sessionMessages.openInbox(String(req.params.sessionId), send, close);
+    if (!out.ok) {
+      const status = out.error === 'invalid_session_id' ? 400
+        : out.error === 'not_a_desk_session' ? 404
+        : out.error === 'too_many_inboxes' ? 429 : 503;
+      return res.status(status).json({ error: out.error, message: out.message });
+    }
+    if (done) return out.release();
+    release = out.release;
+    timer = setTimeout(() => finish(() => res.status(204).end()), waitMs);
+    res.on('close', () => finish(() => {}));
+  });
+
+  router.post('/messages/:messageId', (req, res) => {
+    if (!sessionMessages) return res.status(503).json({ error: 'messages_not_enabled' });
+    const id = String(req.params.messageId);
+    if (!MESSAGE_ID_RE.test(id)) return res.status(400).json({ error: 'invalid_message_id' });
+    const body = req.body || {};
+    const out = sessionMessages.decide(id, body.answer, 'dashboard');
+    if (!out.ok) {
+      const status = out.error === 'message_not_found' ? 404 : out.error === 'invalid_answer' ? 400 : 409;
+      return res.status(status).json({ error: out.error, message: out.message });
+    }
+    log.info('Message ' + id + ' ' + (body.answer === 'accept' ? 'let through' : 'turned down') + ' at the dashboard');
+    res.json({ message: out.message });
+  });
+
+  router.get('/campaigns', (req, res) => {
+    if (!campaigns) return res.json({ enabled: false, campaigns: [] });
+    res.json({ enabled: true, campaigns: campaigns.list() });
+  });
+
+  router.get('/campaigns/:id', (req, res) => {
+    const c = campaignOr404(req, res);
+    if (!c) return;
+    res.json(campaigns.describe(c, { full: true }));
+  });
+
+  // Propose a campaign for a session: { instanceId } or { cwd, sessionId? },
+  // and optionally { file }.
+  router.post('/campaigns', (req, res) => {
+    if (!campaigns) return res.status(503).json({ error: 'campaigns_not_enabled' });
+    const body = req.body || {};
+    let cwd = body.cwd;
+    let sessionId = body.sessionId;
+    if (typeof body.instanceId === 'string') {
+      const inst = instanceManager.get(body.instanceId);
+      if (!inst) return res.status(404).json({ error: 'instance_not_found' });
+      if (inst.agentType && inst.agentType !== 'claude') {
+        return res.status(400).json({ error: 'unsupported_agent', message: 'Campaigns run Claude sessions for now.' });
+      }
+      cwd = inst.cwd;
+      sessionId = inst.sessionId || undefined;
+    }
+    if (body.file !== undefined && typeof body.file !== 'string') return res.status(400).json({ error: 'invalid_file' });
+    const out = campaigns.create({ cwd, file: body.file, sessionId, channel: 'dashboard' });
+    if (!out.ok) return sendCampaignFailure(res, out);
+    res.status(201).json({ campaign: out.campaign, decision: out.decision });
+  });
+
+  router.post('/campaigns/:id/decisions/:decisionId', async (req, res) => {
+    const c = campaignOr404(req, res);
+    if (!c) return;
+    const body = req.body || {};
+    try {
+      const out = await campaigns.answer(c.id, String(req.params.decisionId), {
+        answer: body.answer, text: body.text, hash: body.hash, channel: 'dashboard', decidedBy: 'user',
+      });
+      if (!out.ok) return sendCampaignFailure(res, out);
+      res.json({ decision: out.decision, campaign: out.campaign });
+    } catch (err) {
+      log.error('campaign answer failed:', err && err.message);
+      res.status(500).json({ error: 'answer_failed' });
+    }
+  });
+
+  for (const action of ['pause', 'resume', 'stop']) {
+    router.post('/campaigns/:id/' + action, async (req, res) => {
+      const c = campaignOr404(req, res);
+      if (!c) return;
+      const body = req.body || {};
+      try {
+        const out = await campaigns[action](c.id, {
+          channel: 'dashboard', decidedBy: 'user', text: typeof body.text === 'string' ? body.text.slice(0, 4000) : undefined,
+        });
+        if (!out.ok) return sendCampaignFailure(res, out);
+        res.json({ campaign: out.campaign });
+      } catch (err) {
+        log.error('campaign ' + action + ' failed:', err && err.message);
+        res.status(500).json({ error: action + '_failed' });
+      }
+    });
+  }
+
+  router.post('/campaigns/:id/gate', (req, res) => {
+    const c = campaignOr404(req, res);
+    if (!c) return;
+    const body = req.body || {};
+    const out = campaigns.runGate(c.id, { milestone: typeof body.milestone === 'string' ? body.milestone : undefined }, { channel: 'dashboard' });
+    if (!out.ok) return sendCampaignFailure(res, out);
+    res.status(202).json({ run: out.run });
+  });
+
+  router.get('/campaigns/:id/ledger', (req, res) => {
+    const c = campaignOr404(req, res);
+    if (!c) return;
+    const since = Math.max(0, parseInt(req.query.since, 10) || 0);
+    const limit = Math.min(500, Math.max(1, parseInt(req.query.limit, 10) || 100));
+    res.json(campaigns.ledgerSince(c.id, since, limit));
   });
 
   return router;

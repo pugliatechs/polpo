@@ -24,9 +24,46 @@ const os = require('os');
 const path = require('path');
 const readline = require('readline');
 const { logPrefix } = require('./log-prefix');
+const { parseTabContext } = require('./tab-context');
+const { agentEnv } = require('../util/agent-env');
 
 const DEFAULT_SERVER = 'ws://127.0.0.1:7890';
+const CHROME_TOOL_PREFIX = 'mcp__claude-in-chrome__';
 const UPLOAD_DIR = path.join(os.tmpdir(), 'polpo-uploads');
+const APPROVAL_CALL_TIMEOUT_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * What a browser session's agent is told about polpo's guard. The sites
+ * are host names polpo has already checked.
+ */
+function browserInstructions(sites) {
+  return [
+    'Browser rules set by polpo, the tool that runs this session for the user:',
+    '- Use the browser only on these sites: ' + sites.join(', ') + '. polpo refuses to navigate anywhere else, and refuses to read a tab that is on another site.',
+    '- Reading, scrolling, screenshots and filling form fields are free on these sites. A click, a key press, or text typed with a newline commits something: polpo puts it to the user unless a grant covers the site.',
+    '- To commit a form: fill it, take a screenshot with computer {"action": "screenshot", "save_to_disk": true}, then call polpo_request_browser_grant with the site, the purpose, the steps you will take, the minutes you need and the screenshot path. Wait for the answer, and follow it.',
+    '- Send each action that follows a navigation or a click on a tab as a separate call, not in the same browser_batch: until the result says where the tab is, polpo does not know the page and refuses the batch.',
+    '- Never type passwords, one-time codes or other credentials. If a site shows a login page or logs you out, stop and report it.',
+  ].join('\n');
+}
+
+/**
+ * Settings polpo adds to an isolated session (a campaign's).
+ *
+ * Any other CLI session of the same OS user can message a session on this
+ * machine (cross-session messaging), and polpo would neither see nor record
+ * it; an isolated
+ * session takes text only from polpo, so it refuses those messages.
+ *
+ * The CLI adds a co-author line to the agent's commits by default; a
+ * campaign's commits are yours, judged by your verdicts, so polpo turns it
+ * off unless POLPO_CAMPAIGN_ATTRIBUTION=1 keeps the CLI's default.
+ */
+function isolatedSettings(env) {
+  const out = { crossSessionInbound: 'refuse' };
+  if ((env || {}).POLPO_CAMPAIGN_ATTRIBUTION !== '1') out.attribution = { commit: '', pr: '' };
+  return out;
+}
 
 class WrappedAgent {
   constructor(options = {}) {
@@ -55,6 +92,16 @@ class WrappedAgent {
     // polpo's approval prompt as usual.
     this.claudePermissionMode = options.claudePermissionMode || null;
     this.claudeBinary = options.claudeBinary || 'claude';
+    // A browser session: { sites, cli: { allowedTools, askTools,
+    // disallowedTools } }, built by polpo's browser guard. Only a session
+    // the gateway opened with browser.sites has one; nothing else gets
+    // --chrome.
+    this.browser = options.browser || null;
+    // A session that must not load the operator's settings files (a
+    // campaign's): see _isolatedArgs().
+    this.isolateSettings = options.isolateSettings === true;
+    // Ids of the browser tool calls whose results are still to come.
+    this._browserToolUses = new Set();
 
     // Hub connection state
     this.instanceId = null;
@@ -70,6 +117,18 @@ class WrappedAgent {
     this.claudeSessionId = null;
     this.busy = false;
     this.outputBuffer = '';
+    // Background work (a backgrounded Bash command, a background agent)
+    // the CLI reports as still running, from its background_tasks_changed
+    // messages. When it finishes, the CLI starts a turn on its own to
+    // report on it, so a caller that ends the run at the first idle loses
+    // that report. Watchers (ambient) and tasks a tool call waits for
+    // (awaited) never produce such a turn, so they are left out.
+    this._backgroundTasks = new Set();
+    // Every task id ever counted above for the current process. A
+    // finishing task can leave the set before or after its notification,
+    // and foreground commands get notifications too, so this is what
+    // tells a notification that will start a turn from one that will not.
+    this._followUpTaskIds = new Set();
 
     // Permission server path for MCP-based approval
     this.permissionServerPath = path.join(__dirname, 'permission-server.js');
@@ -143,7 +202,11 @@ class WrappedAgent {
 
     this.ws.on('open', () => {
       this._log('Connected to hub');
-      this._sendToHub({ type: 'status', status: this.busy ? 'busy' : 'idle' });
+      this._sendToHub({
+        type: 'status',
+        status: this.busy ? 'busy' : 'idle',
+        backgroundTasks: this._backgroundTasks.size,
+      });
     });
 
     this.ws.on('message', (raw) => {
@@ -190,6 +253,60 @@ class WrappedAgent {
 
   // --- Claude CLI process management ---
 
+  /**
+   * CLI arguments of a browser session. The `ask` rules (the whole
+   * browser server and each tool) are what make every browser call reach
+   * polpo's guard: without them the CLI lets these tools through in auto
+   * mode without asking. They hold in every
+   * permission mode, and a project's settings cannot override them.
+   * --strict-mcp-config keeps the operator's own MCP servers out of a
+   * session driven from outside; the explicit --permission-mode keeps a
+   * project's defaultMode from changing it.
+   */
+  _browserArgs() {
+    const cli = this.browser.cli || {};
+    const args = ['--chrome', '--strict-mcp-config', '--permission-mode', this.claudePermissionMode || 'default'];
+    if (Array.isArray(cli.allowedTools) && cli.allowedTools.length) args.push('--allowedTools', ...cli.allowedTools);
+    if (Array.isArray(cli.disallowedTools) && cli.disallowedTools.length) args.push('--disallowedTools', ...cli.disallowedTools);
+    args.push('--settings', JSON.stringify(Object.assign({
+      permissions: { ask: Array.isArray(cli.askTools) ? cli.askTools : [], disableBypassPermissionsMode: 'disable' },
+    }, this.isolateSettings ? isolatedSettings(process.env) : {})));
+    args.push('--append-system-prompt', browserInstructions(this.browser.sites || []));
+    return args;
+  }
+
+  /**
+   * CLI arguments of a session that loads none of the settings files
+   * (user, project, local). Their `allow` rules are the operator's at the
+   * desk, and the CLI applies them before it asks polpo, so a campaign
+   * would run `git push` or `ssh` to a server without anyone seeing it. With
+   * none loaded, everything the permission mode does not allow comes to
+   * polpo. --strict-mcp-config keeps the operator's MCP servers out as well;
+   * --settings, which still applies, turns bypass mode off and sets what
+   * isolatedSettings() adds. A browser session already has both flags.
+   */
+  _isolatedArgs() {
+    const args = ['--setting-sources', ''];
+    if (!this.browser) {
+      args.push('--strict-mcp-config');
+      args.push('--settings', JSON.stringify(Object.assign({
+        permissions: { disableBypassPermissionsMode: 'disable' },
+      }, isolatedSettings(process.env))));
+    }
+    return args;
+  }
+
+  /**
+   * Load the settings files or not, for the next process. Like a change of
+   * permission mode, it releases the running one.
+   */
+  setIsolateSettings(on) {
+    const next = on === true;
+    if (next === this.isolateSettings) return;
+    this.isolateSettings = next;
+    this.releaseProcess();
+  }
+
   spawnClaude() {
     const args = [
       '--output-format', 'stream-json',
@@ -205,7 +322,7 @@ class WrappedAgent {
       args.push('--model', this.model);
     }
 
-    if (this.permissionMode === 'bypass') {
+    if (this.permissionMode === 'bypass' && !this.browser && !this.isolateSettings) {
       args.push('--dangerously-skip-permissions');
     } else {
       // Use the MCP permission server for interactive approval from the phone.
@@ -216,12 +333,19 @@ class WrappedAgent {
           polpo: {
             command: process.execPath,
             args: [permissionServerPath],
+            // claude aborts an MCP call that is silent for 30 minutes
+            // unless the server sets its own timeout. An approval in a
+            // campaign waits for you as long as it takes; the hub still
+            // denies an ordinary one after five minutes.
+            timeout: APPROVAL_CALL_TIMEOUT_MS,
             env: {
               POLPO_INSTANCE_ID: this.instanceId,
               POLPO_HUB_URL: this.serverUrl
                 .replace('ws://', 'http://')
                 .replace('wss://', 'https://'),
               ...(this.token ? { POLPO_AUTH_TOKEN: this.token } : {}),
+              // Offers polpo_request_browser_grant next to polpo_approve.
+              ...(this.browser ? { POLPO_BROWSER: '1' } : {}),
             },
           },
         },
@@ -229,9 +353,12 @@ class WrappedAgent {
       const mcpConfigPath = path.join(os.tmpdir(), `polpo-mcp-${this.instanceId}.json`);
       fs.writeFileSync(mcpConfigPath, JSON.stringify(mcpConfigObj, null, 2), { mode: 0o600 });
       this._log(`MCP config written to ${mcpConfigPath}`);
-      if (this.claudePermissionMode) {
+      if (this.browser) {
+        args.push(...this._browserArgs());
+      } else if (this.claudePermissionMode) {
         args.push('--permission-mode', this.claudePermissionMode);
       }
+      if (this.isolateSettings) args.push(...this._isolatedArgs());
       args.push('--permission-prompt-tool', 'mcp__polpo__polpo_approve');
       args.push('--mcp-config', mcpConfigPath);
     }
@@ -241,7 +368,7 @@ class WrappedAgent {
     // Ensure claude uses the same node version as the server process
     // to avoid compatibility issues with newer system node versions.
     const nodeDir = path.dirname(process.execPath);
-    const env = { ...process.env };
+    const env = agentEnv();
     if (!env.PATH || !env.PATH.startsWith(nodeDir)) {
       env.PATH = nodeDir + ':' + (env.PATH || '');
     }
@@ -252,6 +379,9 @@ class WrappedAgent {
       env,
     });
     this.claude = proc;
+    // The CLI reports background tasks per process and sends nothing at
+    // startup, so a new process starts from an empty set.
+    this._resetBackgroundTasks();
 
     // Parse stdout as newline-delimited JSON
     const rl = readline.createInterface({ input: proc.stdout });
@@ -285,6 +415,7 @@ class WrappedAgent {
       if (this._released.has(proc)) return;
       this.claude = null;
       this.busy = false;
+      this._resetBackgroundTasks();
       this._sendToHub({ type: 'status', status: 'idle' });
       this._sendToHub({
         type: 'output',
@@ -316,7 +447,7 @@ class WrappedAgent {
       case 'system': {
         if (msg.subtype === 'init') {
           this.claudeSessionId = msg.session_id;
-          this._log(`Session: ${msg.session_id} (model: ${msg.model})`);
+          this._log(`Session: ${msg.session_id} (instance ${this.instanceId}, model: ${msg.model})`);
 
           // Bridge session_info to the hub so the dashboard can dedup
           this._sendToHub({
@@ -337,6 +468,26 @@ class WrappedAgent {
               contentType: 'json',
             },
           });
+        } else if (msg.subtype === 'background_tasks_changed') {
+          // The full live set after each change: replace, never merge.
+          const next = new Set();
+          for (const t of Array.isArray(msg.tasks) ? msg.tasks : []) {
+            if (!t || typeof t.task_id !== 'string' || !t.task_id) continue;
+            if (t.ambient === true || t.awaited === true) continue;
+            next.add(t.task_id);
+            this._followUpTaskIds.add(t.task_id);
+          }
+          this._backgroundTasks = next;
+        } else if (msg.subtype === 'task_notification') {
+          // A background task finished. If the agent is idle, the CLI now
+          // starts a turn of its own to report on it; mark it busy so the
+          // hub, and a runner waiting on that turn, see it begin. One that
+          // finishes mid-turn is folded into that turn, nothing to do.
+          if (!this.busy && this.claude
+              && typeof msg.task_id === 'string' && this._followUpTaskIds.has(msg.task_id)) {
+            this.busy = true;
+            this._sendToHub({ type: 'status', status: 'busy' });
+          }
         }
         break;
       }
@@ -363,6 +514,10 @@ class WrappedAgent {
               },
             });
           } else if (block.type === 'tool_use') {
+            // Only these calls' results carry a Tab Context polpo trusts.
+            if (this.browser && typeof block.name === 'string' && block.name.indexOf(CHROME_TOOL_PREFIX) === 0 && block.id) {
+              this._browserToolUses.add(block.id);
+            }
             this.busy = true;
             this._sendToHub({ type: 'status', status: 'busy' });
             this._sendToHub({
@@ -390,6 +545,17 @@ class WrappedAgent {
 
         for (const block of content) {
           if (block.type === 'tool_result') {
+            // Where each browser tab is now, from the full result: the
+            // copy below is cut, and the Tab Context block comes last.
+            // Only from a Claude in Chrome call's result: any other tool's
+            // result (a fetched page, a file) could carry a forged block.
+            // A successful result without a readable block leaves polpo not
+            // knowing any page: it says so rather than keep a stale one.
+            if (this.browser && this._browserToolUses.delete(block.tool_use_id)) {
+              const tabs = parseTabContext(block.content);
+              if (tabs) this._sendToHub({ type: 'browser_tabs', tabs });
+              else if (!block.is_error) this._sendToHub({ type: 'browser_tabs', tabs: null });
+            }
             const resultText = typeof block.content === 'string'
               ? block.content
               : JSON.stringify(block.content);
@@ -418,7 +584,14 @@ class WrappedAgent {
           || this._lastStopReason
           || null;
         this._lastStopReason = null;
-        this._sendToHub({ type: 'status', status: 'idle', stopReason: stopReason });
+        // A non-zero count means this turn is not the agent's last word:
+        // it will continue on its own when that work finishes.
+        this._sendToHub({
+          type: 'status',
+          status: 'idle',
+          stopReason: stopReason,
+          backgroundTasks: this._backgroundTasks.size,
+        });
         if (msg.result) {
           this._sendToHub({
             type: 'message',
@@ -602,7 +775,7 @@ class WrappedAgent {
     await this.register();
     this.connectToHub();
     this._log(`Registered as "${this.name}" (${this.instanceId})`);
-    this._log('Waiting for prompts from phone...');
+    this._log('Waiting for prompts...');
     // Don't spawn claude yet — wait for the first prompt from the phone
   }
 
@@ -625,6 +798,7 @@ class WrappedAgent {
     this._released.add(proc);
     this.claude = null;
     this.busy = false;
+    this._resetBackgroundTasks();
     this._sendToHub({ type: 'status', status: 'idle' });
     proc.kill('SIGTERM');
   }
@@ -647,6 +821,11 @@ class WrappedAgent {
     clearTimeout(this.reconnectTimer);
     if (this.claude) this.claude.kill('SIGTERM');
     if (this.ws) this.ws.close();
+  }
+
+  _resetBackgroundTasks() {
+    this._backgroundTasks = new Set();
+    this._followUpTaskIds = new Set();
   }
 
   _log(msg) {
@@ -686,4 +865,4 @@ async function runWrapped(options = {}) {
   return agent;
 }
 
-module.exports = { WrappedAgent, runWrapped };
+module.exports = { WrappedAgent, runWrapped, browserInstructions, isolatedSettings };

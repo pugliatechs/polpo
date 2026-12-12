@@ -10,17 +10,50 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 
 const BRIDGE_PATH = path.join(__dirname, 'bridge.js');
 const BRIDGE_START_TIMEOUT = 5000; // 5s to start
 const BRIDGE_START_POLL = 200; // poll interval
+// A Unix socket path fits in 104 bytes on macOS and 108 on Linux, NUL included.
+const MAX_SOCKET_PATH = 103;
+
+function isDir(p) {
+  try { return fs.statSync(p).isDirectory(); } catch { return false; }
+}
+
+/**
+ * The directory that holds the bridges' sockets, state and logs: only this
+ * account may use it. POLPO_BRIDGE_DIR, else $XDG_RUNTIME_DIR/polpo, else
+ * ~/.config/polpo/bridges. A shared directory such as /tmp would let another
+ * account create a bridge's socket first and get what the hooks send.
+ * Throws when the directory is not this account's private directory.
+ */
+function bridgeDir() {
+  const runtime = process.env.XDG_RUNTIME_DIR;
+  const dir = process.env.POLPO_BRIDGE_DIR
+    || (runtime && isDir(runtime) ? path.join(runtime, 'polpo') : null)
+    || path.join(os.homedir(), '.config', 'polpo', 'bridges');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const st = fs.lstatSync(dir);
+  if (!st.isDirectory()) throw new Error(`bridge directory ${dir} is not a directory`);
+  if (typeof process.getuid === 'function') {
+    if (st.uid !== process.getuid()) throw new Error(`bridge directory ${dir} belongs to another account`);
+    if (st.mode & 0o077) fs.chmodSync(dir, 0o700);
+  }
+  return dir;
+}
 
 /**
  * Compute the Unix socket path for a given working directory.
  */
 function getSocketPath(cwd) {
   const hash = crypto.createHash('md5').update(cwd).digest('hex').slice(0, 12);
-  return `/tmp/polpo-${hash}.sock`;
+  const socketPath = path.join(bridgeDir(), `polpo-${hash}.sock`);
+  if (Buffer.byteLength(socketPath) > MAX_SOCKET_PATH) {
+    throw new Error(`bridge socket path ${socketPath} is longer than ${MAX_SOCKET_PATH} bytes; set POLPO_BRIDGE_DIR to a shorter private directory`);
+  }
+  return socketPath;
 }
 
 /**
@@ -67,8 +100,8 @@ function startBridge(options = {}) {
   if (options.socketPath) args.push('--socket', options.socketPath);
   if (options.token) args.push('--token', options.token);
 
-  const logFile = (options.socketPath || '/tmp/polpo-bridge').replace('.sock', '.log');
-  const out = fs.openSync(logFile, 'a');
+  const logFile = (options.socketPath || path.join(bridgeDir(), 'bridge.sock')).replace(/\.sock$/, '.log');
+  const out = fs.openSync(logFile, 'a', 0o600);
 
   const env = { ...process.env };
   if (options.token) {
@@ -208,6 +241,7 @@ function readStdin() {
 }
 
 module.exports = {
+  bridgeDir,
   getSocketPath,
   isBridgeRunning,
   startBridge,

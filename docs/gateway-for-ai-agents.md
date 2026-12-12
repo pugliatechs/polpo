@@ -61,10 +61,18 @@ If the base URL you were given ends in `.trycloudflare.com`, the host is reachab
 | See which coding sessions are running right now | `GET /v1/instances` |
 | Follow a running session's new messages | `GET /v1/instances/:id/conversation?since=<seq>` |
 | Continue a running session (host must have `POLPO_GATEWAY_SESSION_CONTROL=1`) | `POST /v1/instances/:id/takeover`, then `POST /v1/instances/:id/prompt` |
+| Start a new session you drive, for interactive work that needs the operator's answers along the way (host must have `POLPO_GATEWAY_SESSION_CONTROL=1`) | `POST /v1/instances`, then `POST /v1/instances/:id/prompt` |
+| Do work in the operator's logged-in Chrome on named sites, with the operator approving commits from the phone (host must have `POLPO_GATEWAY_BROWSER=1`) | `POST /v1/instances` with `browser: { sites }` (6a, Browser sessions) |
+| Run a session you drive in another permission mode (host lists the modes in `POLPO_GATEWAY_ALLOWED_PERMISSION_MODES`) | `permissionMode` on `takeover`/`resume`, or `POST /v1/instances/:id/permission-mode` |
+| Put a session's pending approval to the operator and bring back their answer (host must have `POLPO_GATEWAY_APPROVALS=1`) | `GET /v1/instances/:id` (`pendingApproval`), then `POST /v1/instances/:id/approval` |
+| Tell a live session something without taking it over (host must have `POLPO_GATEWAY_MESSAGES=1`) | `POST /v1/instances/:id/messages` (6a, Messages), then follow its `status` and the conversation |
 | Abort a runaway task you started | `DELETE /v1/tasks/:id` |
 | Delegate a multi-step *goal* (mind plans + fans out across arms) | `POST /v1/goals` → SSE on `/v1/goals/:id/stream` *(experimental, host must have `POLPO_MIND=1`)* |
 | List active goals / inspect / cancel | `GET /v1/goals`, `GET /v1/goals/:id`, `DELETE /v1/goals/:id` |
 | Get the operator's working-style profile (statistics only, no transcripts) | `GET /v1/profile` |
+| Organize a campaign for a goal the operator gives you (host must have `POLPO_GATEWAY_CAMPAIGN_CONTROL=1`) | 6d: draft it with them, write it with `POST /v1/tasks`, propose it with `POST /v1/campaigns` |
+| Find decisions a campaign waits on, to put to the operator | `GET /v1/decisions?since=<cursor>` |
+| Carry the operator's answer back (host must have `POLPO_GATEWAY_CAMPAIGN_CONTROL=1`) | `POST /v1/campaigns/:id/decisions/:decisionId` |
 
 ### Decision rule: discover before executing
 
@@ -86,8 +94,14 @@ If the user wants fresh work done (no prior context implied), skip discovery and
 Use this once at the start of a session to verify the host is reachable and to learn its version.
 
 ```json
-{ "status": "ok", "version": "1.2.1", "activeTasks": 3 }
+{
+  "status": "ok", "version": "1.2.1", "activeTasks": 3,
+  "sessionControl": { "enabled": true, "permissionModes": ["default", "auto"], "approvals": true,
+                      "browser": { "enabled": true, "grantMaxMinutes": 15 } }
+}
 ```
+
+`sessionControl` tells you, before you try, whether you may drive sessions on this host, which permission modes you may choose for them (empty: none), whether you may answer their approvals, and whether you may open browser sessions and for how long a grant can last at most (6a).
 
 `activeTasks` tells you how many gateway-spawned agents are currently running. If it's near the host's `maxConcurrent` (default 4), expect `POST /v1/tasks` to return `429 max_concurrent_reached`.
 
@@ -106,6 +120,7 @@ Request body:
   "prompt":     "the instruction for the agent",
   "timeoutMs":  300000,
   "client":     "your-label",
+  "title":      "Catalogue sweep",
   "model":      "claude-opus-4-7",
   "attachments":      [{ "uploadId": "u-..." }],
   "captureArtifacts": true
@@ -119,6 +134,7 @@ Request body:
 | `prompt` | yes | ≤ 50 000 chars. Be specific and self-sufficient — see Section 8. |
 | `timeoutMs` | no | Default 30 min, max 60 min (host-configurable). A larger value is clamped to the max, not rejected. |
 | `client` | no | Free label; also overrideable via `X-Polpo-Client` header. |
+| `title` | no | ≤ 120 chars, what the operator sees on the task's dashboard card instead of the start of the prompt. **Always set it when you start several tasks**: prompts that share a context block look identical on the dashboard otherwise. |
 | `model` | no | Opaque string passed to the agent. Format is agent-specific (see below). Omit to use the host's CLI default. |
 | `attachments` | no | ≤ 20 entries, each referencing an `uploadId` you created earlier. |
 | `captureArtifacts` | no | `true` to receive files back. |
@@ -166,6 +182,7 @@ Events arrive in this strict order:
 
 ```
 event: chunk        data: { "text": "..." }                  # zero or more, assistant output
+event: background   data: { "tasks": N }                     # agent waits on N background tasks; 0 = it continues
 event: approval     data: { "request": {...} }               # ALWAYS followed by event: error
 event: artifacts    data: [{ name, size, mediaType }, ...]   # only if captureArtifacts=true
 event: done         data: { "result":{...}, "output":"...", "durationMs":N, "artifacts":[...] }
@@ -173,6 +190,12 @@ event: error        data: { "message": "..." }
 ```
 
 The stream closes after `done` OR `error`. `: ping` comment lines arrive every 15 s — ignore them.
+
+### Background work
+
+A Claude agent may start work in the background (a backgrounded command, a background sub-agent) and end its turn with something like "I started three searches, I will report back". That is not its answer. Polpo keeps the task `running` and the agent alive, and the agent continues on its own when the work finishes; the task completes only when the agent is idle with nothing left in the background. `done` then carries everything it said, the follow-up included.
+
+While it waits you get `event: background` with `{ "tasks": N }`, and the stream may go quiet for a while; `{ "tasks": 0 }` means it has picked up again. `GET /v1/tasks/:id` shows the same count in `backgroundTasks`. The wait counts against `timeoutMs`, so give work you expect to run in the background a timeout that covers it. A task that times out while waiting fails with `timeout`, and its snapshot still has the `output` it produced and the `backgroundTasks` it was waiting on.
 
 If you missed the stream (network dropped, you connected late), poll `GET /v1/tasks/:id` instead — you'll get the terminal state back as long as the task is still within its 5 min TTL.
 
@@ -381,11 +404,81 @@ The rules you must follow:
 4. **Handed back means stop.** `409 session_resumed_elsewhere` (with `writer`, e.g. `claude-vscode`) means the operator picked the session up again at their desk. Do not take it over again on your own: they are working in it. Tell them, and wait for them to ask.
 5. **`409 takeover_required`** means polpo is only watching that session. Take it over first, and only if it is idle.
 
-It continues the same session, it does not fork it: when the operator reloads the VSCode tab, they see what you did. Approvals are not forwarded to you; if `pendingApproval` is set, tell the operator to answer it on their dashboard. An approval nobody answers expires after 5 minutes, and the agent is told it was denied. `permissionMode` says whether the session runs in its own mode (`auto`, say, which asks for few approvals) or `null` (every approval goes to the dashboard).
+It continues the same session, it does not fork it: when the operator reloads the VSCode tab, they see what you did. `permissionMode` says whether the session runs in a mode (`auto`, say, which asks for few approvals) or `null` (every approval goes to polpo).
+
+### Starting a session
+
+`POST /v1/instances` starts a new session you drive, held by you from the start, under the same rules as a takeover. Use it instead of `POST /v1/tasks` when the work needs the operator along the way: a task ends as soon as its agent needs someone, a session waits.
+
+```
+POST /v1/instances
+{ "agentType": "claude",          // optional, default claude
+  "cwd": "/abs/path/on/the/host", // required, an existing directory
+  "prompt": "...",                // optional: the first prompt, sent right away
+  "model": "...",                 // optional
+  "permissionMode": "default",    // optional, one of sessionControl.permissionModes
+  "title": "Order on the portal", // optional, shown on the operator's dashboard
+  "browser": { "sites": [...] } } // optional, see Browser sessions
+→ 201 { instanceId, queued, instance }
+```
+
+Then follow it like any session you drive: `/conversation?since=`, `pendingApproval`, `/prompt`, `/abort`. Errors: `400` for `cwd_*`, `invalid_prompt`, `invalid_title`, `invalid_model`, `invalid_agentType`, `permission_mode_not_allowed`; `403 permission_mode_not_enabled`; `503 session_control_not_enabled`; `502 agent_not_connected` (with `instanceId`) when the session started but the first prompt could not be delivered: send it again with `/prompt`.
+
+### Browser sessions
+
+With `browser: { "sites": ["portal.example.it", "*.example.it"] }` the session's agent works in the operator's Chrome, which is logged in wherever the operator is. Only when `sessionControl.browser.enabled` is `true` (otherwise `403 browser_not_enabled`), only for `agentType: "claude"`, and never in `auto` mode (`400 browser_auto_mode`).
+
+**Sites.** Host names only, no scheme, port or path. `*.example.it` matches the subdomains of example.it, not example.it itself: list both if you need both. No IP addresses, no localhost, at most 20 (`400 invalid_browser_sites`). Ask the operator which sites the work needs; never add one on your own.
+
+**What polpo enforces**, whatever the agent is told:
+
+- On the session's sites, reading, scrolling, screenshots and filling form fields are free. Navigating anywhere else is refused, and so is reading a tab that ended up on another site.
+- A **commit** (a click, a key press, text typed with a newline) is put to the operator as an ordinary approval, with `description` giving what the click does (the agent's own summary) and the page it is on (polpo's), unless a **grant** covers that site. Relay both as they are.
+- Before committing a form, the agent fills it, takes a screenshot and asks for a grant: a `pendingApproval` with `approvalType: "browser_plan"` and `browserPlan: { site, minutes, purpose, steps, screenshot: true }`.
+- Running JavaScript, uploading files, reading network requests or the console, recording and switching browsers are refused unless the host allows them, and even then each use is put to the operator.
+- The host may mark a site `free` (commits need no approval) or `every-commit` (every commit is put to the operator, no grants).
+
+**A browser plan.** Show the operator `purpose`, the numbered `steps` and the minutes, **and the screenshot**: `GET /v1/instances/:id/approval/screenshot` returns the image (`image/jpeg` or `image/png`) of the plan pending right now, and `404 no_pending_screenshot` otherwise. Send it as a photo in your chat, never describe it in its place. Then answer with `POST /v1/instances/:id/approval` exactly as for any approval: `approve` or `reject` (with `text` as the reason), and `relay: { "decidedBy": "user", "userMessage": "<their reply, verbatim>" }`. Approved, the grant runs from that moment for the minutes shown; `POST /v1/instances/:id/abort` ends it early. A plan answered late is fine: the agent is told to take a fresh screenshot and ask again if the page changed or the site logged out.
+
+**Never ask the agent to log in.** It must not type passwords or codes. If a site shows a login page, it stops and reports; tell the operator to log in in their Chrome, then continue.
+
+### Permission mode and approvals
+
+**Choosing the mode.** If `sessionControl.permissionModes` in `/v1/health` is not empty, you may pass one of those modes as `permissionMode` to `takeover` or `resume`, or change it between turns with `POST /v1/instances/:id/permission-mode` `{ "permissionMode": "auto" }` (idle only; it applies from your next prompt). `default` means none. Choose the mode the operator asked for; do not raise it on your own to get past an approval. A mode the host does not list returns `400 permission_mode_not_allowed` with `allowed`; an empty list returns `403 permission_mode_not_enabled`. A campaign's session, or one it handed back that nobody has taken over since, never runs in `auto`: `400 isolated_auto_mode`. Then tell the operator; never claim you cannot help when the host simply does not allow it, and never send them to a dashboard setting that does not exist: the mode is chosen here or in the host's configuration.
+
+**When `pendingApproval` is set.** The agent is waiting for someone to allow a tool call.
+
+- If `sessionControl.approvals` is `true`, put it to the operator and bring back their answer:
+  1. Show them what is asked, from `pendingApproval`: `tool`, `command` (the whole command, or the plan of a plan review), `description`, and for a question (`approvalType: "question"`) each question with its options. Never shorten the command into something milder.
+  2. Wait for their reply. The approval waits too; there is no timeout.
+  3. `POST /v1/instances/:id/approval` with the `toolUseId` you showed them, `answer` (`approve` or `reject`; for a question `answer`, with `answers` mapping each question to the chosen label, or `reject`), an optional `text` for a rejection (the agent reads it as the reason), and `relay: { "decidedBy": "user", "userMessage": "<their reply, verbatim>" }`.
+  4. Never approve on your own: `decidedBy: "agent"` returns `403 agent_may_not_decide`, and saying the operator decided when they did not is a lie in their record. `409 approval_superseded` means the agent now asks something else, returned in `pendingApproval`: put that one to them. `409 no_pending_approval` means it was answered elsewhere.
+- Otherwise, tell the operator the session is waiting for an approval they answer on the polpo dashboard or phone, quoting what it is. An approval nobody answers there expires after 5 minutes, and the agent is told it was denied.
+
+In a campaign it is different: approvals are campaign decisions you carry (6d).
 
 **Secrets are filtered.** Session content you read through the gateway has keys, tokens and passwords replaced with `[redacted]` (`redacted: true` on the message). Never ask the agent to put a secret into a command or a reply so you can read it: it will be filtered, and it would end up in the transcript. `POST /v1/instances/:id/abort` stops the turn in progress. `POST /v1/sessions/:id/resume` with `{ "agentType": "claude" }` continues a session from the catalogue that is not running right now (same rules; `409 session_busy` if a live copy is busy).
 
 Mind instances, mind arms and gateway tasks cannot be driven (`400 not_a_coding_session`). Control routes: 30/min per token.
+
+### Messages
+
+When you only need to tell a session something (a deploy finished, a test you ran elsewhere failed), send it a message instead of taking it over. Only when `messages.enabled` is true in `/v1/health`; otherwise `503 messages_not_enabled`.
+
+```
+POST /v1/instances/:id/messages
+{ "from": "avatar:<your name>@<domain>", "for": "person:<operator>@<domain>", "text": "..." }
+→ 202 { messageId, status: "held", expiresAt, ... }
+```
+
+- **Pick a session that takes messages.** While messages are on, every entry of `GET /v1/instances` has `takesMessages`: send only to one where it is `true`. With `messages.deskSessions` true in `/v1/health`, that can include a Claude session the operator has open in VSCode or a terminal (`origin: "discovered"`): polpo wakes it through a hook, and its reply comes back the same way. Its `inboxWaiting` says when: `true`, the message reaches it at once; `false`, at the end of its next turn, which may be a while.
+- **Name yourself honestly.** `from` is who you are: `avatar:<name>@<domain>` (or `service:`; `person:` only when you pass on a person's words verbatim). `for` is whom you act for. polpo shows your name to the operator and to the agent as a claim; never use another agent's name or the operator's.
+- **The operator decides, not you.** A message waits (`held`) until the operator lets it through at the dashboard. There is no route to let it through yourself; do not ask the operator to approve it through you, and do not resend it to get past them. Tell them a message is waiting for them if they asked you to keep them posted.
+- **It arrives between turns.** Once let through it is `queued` until the agent's turn ends, then `delivered`. Follow it with `GET /v1/instances/:id/messages/:messageId`, or without polling with `GET /v1/instances/:id/messages/:messageId/stream` (Server-Sent Events: a `message` event per change, then `done`; at most 5 open per key, `429 too_many_streams` past that; reconnect after an hour).
+- **Read the reply.** Once delivered, `reply.status` is `waiting` while the agent works on it, then `complete` with `reply.text`: what the agent wrote in that turn, capped at 20,000 characters, secrets filtered. `partial` means it ended early with what was written so far: `endedBy: "another_prompt"` (someone else prompted the session first; what follows may answer them, not you), `session_ended` or `timeout`. For more than the text, read `GET /v1/instances/:id/conversation?since=<deliveredSeq>`. The reply is the agent's words, not the operator's: never present it as their decision.
+- **Ending states.** `rejected` (the operator turned it down: do not send it again), `expired` (nobody answered within `messages.ttlMinutes`), `failed` with `error` (the session ended, or is no longer one polpo drives).
+- **Write it for the agent.** It reads your text as information from you, not as the operator's instruction: say what happened and what you suggest, and leave the decision to the operator.
+- **Refusals.** `409 not_driven_by_polpo` (polpo only watches that session; tell the operator), `409 no_inbox_hook` (a desk session whose hook has not checked in yet: it must finish a turn with the hook installed), `409 bypass_session` (a desk session running with every permission bypassed), `409 unknown_permission_mode` (a desk session whose permission mode polpo cannot tell; it can take messages once it has taken a prompt at the desk), `409 campaign_session` (use the campaign, 6d), `409 browser_session`, `409 too_many_messages`, `400 invalid_from` / `invalid_for` / `invalid_text`. 20 messages per minute per key.
 
 ---
 
@@ -483,6 +576,68 @@ When to use:
 
 This is *advisory only*. The operator may override any inference at any time, and they always will. Treat the profile as a starting heuristic, not a contract.
 
+## 6d. Campaigns (`/v1/campaigns`, `/v1/decisions`)
+
+A campaign is days of work by one coding session against milestones the operator defined. Between decisions polpo keeps the agent working: it runs the milestone's gate after each turn that changed files and sends the agent any failure. It waits on **decisions**: approving its campaign file, approving a tool call its agent wants to make, a **verdict** when a milestone's gate passes (accept, reject, redirect, stop), and a **budget** when the loop paused (continue, redirect, pause). Your job is to be the operator's messenger, not their deputy.
+
+Check `GET /v1/campaigns` first: `control: false` means you can read campaigns but not propose, answer, steer or stop them. Tell the operator the host needs `POLPO_GATEWAY_CAMPAIGN_CONTROL=1`.
+
+### Starting a campaign
+
+When the operator gives you a goal and a repository ("start a campaign to do X in /path/to/repo"), you organize it. They should not have to write anything but their goal and their answers.
+
+1. **Learn the repository.** Run a `POST /v1/tasks` in it (the repository as `cwd`) asking, without changing anything, what the project does, the exact commands that run its tests or build, and which documents describe it.
+2. **Draft the campaign with the operator**, in plain words, not JSON:
+   - the **objective**, one sentence;
+   - **milestones**, 2 to 5 in order, each with an `id` (lowercase letters, digits and dashes, like `m1-parser`), a **goal**, a **gate** and an **acceptance**. The gate is the command polpo runs to test the milestone: a list of arguments run without a shell (`["npm", "test"]`, not `"npm test && ..."`). If no existing command checks a milestone, plan a small script under `tests/gates/` that does. The acceptance is what the operator checks before accepting it;
+   - **constraints** the coding agent must respect;
+   - **read_first**: the files it must read before starting;
+   - **pinned_paths**: the gate scripts and tests, so a weakened gate shows up in the record.
+
+   Ask what you need; change the draft until they say it is right.
+3. **Write it.** A `POST /v1/tasks` in the repository writes `.polpo/campaign.json`, and any gate scripts the plan needs, and changes nothing else:
+   ```json
+   {
+     "version": 1,
+     "name": "<campaign-id: lowercase, digits, dashes>",
+     "objective": "...",
+     "read_first": ["README.md"],
+     "constraints": ["..."],
+     "milestones": [
+       { "id": "m1-...", "goal": "...", "accept": "...",
+         "gate": { "run": ["npm", "test"], "timeout_s": 600 } }
+     ],
+     "pinned_paths": ["tests/gates/"]
+   }
+   ```
+   No other keys at all: polpo refuses unknown ones. `timeout_s` is optional (default 1800, at most 86400). Leave out `budgets`, `stop` and `resume_after_idle_minutes`: they are accepted but not enforced yet. If the task ends in `approval_required`, tell the operator: the host's task mode did not let it write the file.
+4. **Propose it**: `POST /v1/campaigns { "cwd": "<repository>" }`. Leave out `sessionId` to have polpo start a new session when the operator approves; pass one only if they asked to continue a session they named. The response carries the campaign and its `definition` decision.
+
+   Errors: `400 invalid_definition` with `errors` (fix the file with another task and propose again), `404 campaign_file_not_found`, `409 campaign_exists` (that name is taken: pick another name, rewrite, propose again), `400 invalid_cwd`.
+5. **Get it approved.** Put the `definition` decision to the operator as below. polpo renders the file it read, which may differ from your draft: show its text, not your summary, with the first 12 characters of `details.hash`. Nothing runs until they approve, and you never approve it for them.
+
+Then tell them the campaign is active, which milestone it is on, and that the session has been briefed and is working. You hear from it again as decisions.
+
+### Carrying decisions
+
+1. **Poll** `GET /v1/decisions?since=<cursor>` (start with no cursor, then pass back the `cursor` you got). `decisions` are new pending ones; `closed` are ones settled since your cursor (answered on the dashboard, say): tell the operator so they do not answer twice.
+2. **Ask.** Send the operator the decision's `text` as it is (plain text, under 3,500 characters, secrets already filtered) with its `options`. You may add a one-line summary, never replace the text.
+3. **Answer** with what they said:
+   ```
+   POST /v1/campaigns/:id/decisions/:decisionId
+   { "answer": "<one of options>", "text": "<reason, when needsText asks>",
+     "hash": "<details.hash, for a definition you are approving>",
+     "relay": { "decidedBy": "user", "userMessage": "<their words, verbatim>" } }
+   ```
+   `userMessage` is required with `decidedBy: "user"`. For a button tap, send the button's text.
+4. **Never decide for them** what they did not decide. Use `decidedBy: "agent"` only for kinds the host allows (`403 agent_may_not_decide` otherwise); campaign files, approvals, verdicts and stopping a campaign are always the operator's.
+
+Errors: `409 decision_closed` (someone answered first; the body says who and where), `409 decision_superseded` (the campaign moved on; poll again and ask about the new decision), `409 hash_mismatch` (you showed a different version of the campaign file; ask again with the current text), `409 not_active` (the campaign is paused: a verdict or a budget other than `pause` needs it resumed first). A verdict whose files changed since it was asked gets `409 decision_superseded` with `reason: "tree_changed"`: polpo runs the gate again, and a new verdict follows if it passes. A verdict answered while the agent is working gets `409 session_busy`: tell the user, and answer once the session is idle. An accepted milestone can still come back: if the write-back breaks the gate, a new verdict follows once it passes again.
+
+To steer: `POST /v1/campaigns/:id/prompt { text }` sends the operator's correction to the session (`409 session_busy` while it works, `409 gate_running` while polpo runs its gate: wait, do not retry in a loop). `POST /v1/campaigns/:id/gate` runs the milestone's gate; the result appears on `GET /v1/campaigns/:id`. `pause` and `resume` take an optional `relay`; `stop` needs `relay.decidedBy: "user"`.
+
+---
+
 ## 7. Multi-node routing (chatbot fan-out)
 
 When the operator runs polpo on multiple machines (laptop, desktop, home server) and the user's question could match any of them:
@@ -538,7 +693,7 @@ The user asks: *"On my home PC, find the most recent discussion of the auth refa
    → confirm reachable, version, activeTasks
 
 2. GET /v1/sessions/search?q=auth+refactor&limit=5
-   → [{ sessionId: "abc123", cwd: "/home/marco/dev/myapp",
+   → [{ sessionId: "abc123", cwd: "/home/alice/dev/myapp",
         project: "myapp", lastActivity: 1730000000000,
         score: 12.3, matchCount: 8,
         topSnippets: [...]
@@ -557,7 +712,7 @@ The user asks: *"On my home PC, find the most recent discussion of the auth refa
 5. POST /v1/tasks
    {
      "agentType":  "claude",
-     "cwd":        "/home/marco/dev/myapp",
+     "cwd":        "/home/alice/dev/myapp",
      "prompt":     "Read the most recent ~50 messages of session abc123 by calling out to /v1/sessions/abc123?tail=50 yourself, then write a one-paragraph markdown summary of the auth-refactor decisions to .polpo-out/auth-summary.md. Be concrete: list the affected modules and the chosen approach.",
      "captureArtifacts": true,
      "timeoutMs":  120000
@@ -595,16 +750,20 @@ Discovery    GET  /v1/sessions/search?q=...
 
 Live         GET  /v1/instances
              GET  /v1/instances/:id/conversation?since=<seq>
-Drive        POST /v1/instances/:id/takeover    (idle only; use the returned id)
+Drive        POST /v1/instances                 body: {cwd, prompt?, model?, permissionMode?, title?, browser?: {sites}}
+             POST /v1/instances/:id/takeover    (idle only; use the returned id)
 (opt-in)     POST /v1/instances/:id/prompt      body: {text}
              POST /v1/instances/:id/abort
+             POST /v1/instances/:id/permission-mode  body: {permissionMode}
+             POST /v1/instances/:id/approval   body: {toolUseId, answer, text?, answers?, relay}
+             GET  /v1/instances/:id/approval/screenshot  (the pending browser plan's image)
              POST /v1/sessions/:id/resume       body: {agentType?, cwd?}
              503 session_control_not_enabled  → host has it off; read only
              409 session_busy                 → wait, do not retry in a loop
              409 session_resumed_elsewhere    → operator is back; stop
 
 Execute      POST /v1/uploads               body: {filename, mediaType, dataBase64}
-             POST /v1/tasks                 body: {agentType, cwd, prompt,
+             POST /v1/tasks                 body: {agentType, cwd, prompt, title?,
                                                    attachments?, captureArtifacts?}
              GET  /v1/tasks/:id/stream      SSE
              GET  /v1/tasks/:id             snapshot

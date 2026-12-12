@@ -13,9 +13,9 @@
 const net = require('net');
 const WebSocket = require('ws');
 const http = require('http');
-const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { getSocketPath } = require('./client');
 
 const INACTIVITY_TIMEOUT = 30 * 60 * 1000; // 30 min
 
@@ -56,10 +56,7 @@ const config = {
 // Derive defaults from cwd
 if (!config.name) config.name = `Claude Code (${path.basename(config.cwd)})`;
 if (!config.project) config.project = path.basename(config.cwd);
-if (!config.socketPath) {
-  const hash = crypto.createHash('md5').update(config.cwd).digest('hex').slice(0, 12);
-  config.socketPath = `/tmp/polpo-${hash}.sock`;
-}
+if (!config.socketPath) config.socketPath = getSocketPath(config.cwd);
 
 // --- State ---
 
@@ -415,7 +412,7 @@ function shutdown() {
 
   // Clean up socket and state files
   try { fs.unlinkSync(config.socketPath); } catch (e) {}
-  try { fs.unlinkSync(config.socketPath.replace('.sock', '.json')); } catch (e) {}
+  try { fs.unlinkSync(config.socketPath.replace(/\.sock$/, '.json')); } catch (e) {}
 
   process.exit(0);
 }
@@ -433,7 +430,7 @@ process.on('SIGTERM', shutdown);
     resetInactivity();
 
     // Write state file so hooks can find us
-    const stateFile = config.socketPath.replace('.sock', '.json');
+    const stateFile = config.socketPath.replace(/\.sock$/, '.json');
     fs.writeFileSync(
       stateFile,
       JSON.stringify({

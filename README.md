@@ -147,6 +147,7 @@ The dashboard shows active sessions, past session history, and lets you send pro
 | Skills Management | Browse, search, install, and remove [skills.sh](https://skills.sh) skills from Claude instance detail view |
 | Mobile-First UI | Dark OLED theme, touch-optimized, safe-area support, responsive layout |
 | Tunnel Access | Expose the hub over the internet with `--tunnel` (cloudflared, localtunnel, ngrok, SSH) |
+| Campaigns | Days of work by one session against milestones and gates you define; polpo keeps the agent working between your decisions, runs the gates, asks for your verdict when one passes, pauses on budgets, keeps a hash-chained steering record, and brings every decision to the dashboard, the phone or a PA through the gateway ([docs/campaigns.md](docs/campaigns.md)) |
 
 > **Note**: Polpo streaming is **near real-time**, not strictly real-time. Auto-discovery relies on filesystem events (`fs.watch`) which have inherent OS-level latency; JSONL/JSON watchers debounce file changes; agents using one-shot process invocation (Codex, Gemini) accumulate deltas before flushing; and when `fs.watch` is unavailable (e.g. inotify limit exhaustion), the system falls back to periodic polling. In practice, latency is typically under one second, but it is not zero.
 
@@ -573,7 +574,7 @@ GET    /v1/tasks/:id/artifacts/:name     host → caller (sealed, signed-attachm
 
 Gateway-spawned agents register in the dashboard with `source: 'gateway:<client>'`, so you can watch what the remote caller is doing from your phone and intervene if needed.
 
-The gateway can also follow the sessions running right now (`GET /v1/instances`, `GET /v1/instances/:id/conversation`), for example so a personal assistant on Telegram can tell you what your coding agent is doing. With `POLPO_GATEWAY_SESSION_CONTROL=1` it can also take over an idle session and continue it, under the same one-writer rule as the dashboard (see [Phone Takeover](#phone-takeover)). Secrets are removed from the session content the gateway returns (`POLPO_GATEWAY_REDACT=0` turns that off), and a session taken over through the gateway keeps its own permission mode only with `POLPO_GATEWAY_INHERIT_PERMISSION_MODE=1`.
+The gateway can also follow the sessions running right now (`GET /v1/instances`, `GET /v1/instances/:id/conversation`), for example so a personal assistant on Telegram can tell you what your coding agent is doing. With `POLPO_GATEWAY_SESSION_CONTROL=1` it can also take over an idle session and continue it, under the same one-writer rule as the dashboard (see [Phone Takeover](#phone-takeover)). Secrets are removed from the session content the gateway returns (`POLPO_GATEWAY_REDACT=0` turns that off), and a session taken over through the gateway keeps its own permission mode only with `POLPO_GATEWAY_INHERIT_PERMISSION_MODE=1`. When the agent is the only way to reach you, the host can let it choose among some modes (`POLPO_GATEWAY_ALLOWED_PERMISSION_MODES=default,auto`, never bypass) and put the session's approvals to you, bringing back your answer in your words (`POLPO_GATEWAY_APPROVALS=1`). It can also start a session of its own (`POST /v1/instances`), and with `POLPO_GATEWAY_BROWSER=1` one that works in your Chrome on the sites it names: polpo decides on every browser action, reading and filling on those sites are free, and each commit is put to you unless you approved the plan, with a screenshot, beforehand (see [docs/gateway.md](docs/gateway.md#browser-sessions)). With `POLPO_GATEWAY_MESSAGES=1` it can send a session a message without taking it over: you let it through at the dashboard, and the agent gets it when its turn ends, marked as the sender's and not yours (see [docs/gateway.md](docs/gateway.md#messages)).
 
 Security: separate Bearer key, per-token rate limits, path-traversal defense at every fs touchpoint, sealed-artifact pattern that defeats TOCTOU, tasks in Claude's `auto` mode with anything it still asks about failing the task (`POLPO_GATEWAY_TASK_PERMISSION_MODE` selects `auto`, `default` or `bypass`), and no new dependencies. Full reference: [docs/gateway.md](docs/gateway.md). Building an AI agent that calls the gateway? See [docs/gateway-for-ai-agents.md](docs/gateway-for-ai-agents.md), a compact, agent-oriented guide.
 
@@ -593,7 +594,9 @@ node bin/polpo.js hooks
 
 Add the output to `~/.claude/settings.json`. The bridge daemon auto-discovers the server token from `~/.config/polpo/server.json` — no manual token passing needed.
 
-> **Note**: Shell hooks from `settings.json` work with the `claude` CLI. The VS Code extension uses its own internal hook mechanism and does not execute shell hooks. For VS Code sessions, auto-discovery provides full conversation sync without hooks.
+> **Note**: Claude Code runs the hooks in `~/.claude/settings.json` in the terminal and in the VS Code extension alike. Auto-discovery syncs the conversation of either without hooks.
+
+`polpo hooks` also prints the inbox hook, for `SessionStart` and `Stop`, that lets messages from other agents reach the Claude sessions you run in VSCode or a terminal (`POLPO_GATEWAY_MESSAGES=1` and `POLPO_GATEWAY_MESSAGES_DESK=1`; see "Messages" in [docs/gateway.md](docs/gateway.md)).
 
 ### Phone Takeover
 
@@ -609,14 +612,26 @@ When you return to your terminal, run `claude --continue` (Claude) or start a ne
 
 ### Approval Mode
 
-To enable phone-based tool approval for hook instances, set `POLPO_APPROVE=1`:
+To enable phone-based tool approval for hook instances, set `POLPO_APPROVE=1` in the PreToolUse command (`polpo hooks` prints this entry with your paths):
 
 ```json
 {
-  "matcher": "",
-  "command": "POLPO_APPROVE=1 node /path/to/polpo/src/hooks/pre-tool-use.js"
+  "hooks": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "POLPO_APPROVE=1 node /path/to/polpo/src/hooks/pre-tool-use.js"
+          }
+        ]
+      }
+    ]
+  }
 }
 ```
+
+A rejection from your phone denies the tool call (`permissionDecision: "deny"`).
 
 ## File Attachments
 
@@ -783,6 +798,7 @@ Connect to `ws://<host>:<port>?role=agent&instanceId=<id>` as an agent, sending 
 | `POLPO_TOKEN` | (none) | Auth token for agents/bridges |
 | `POLPO_NAME` | auto from directory | Display name for the instance |
 | `POLPO_APPROVE` | `0` | Set to `1` for phone approval (hooks only) |
+| `POLPO_BRIDGE_DIR` | `$XDG_RUNTIME_DIR/polpo`, else `~/.config/polpo/bridges` | Where the hooks' bridges keep their sockets, state and logs; it must be your own directory, and polpo makes it private (`0700`). A socket path must fit in 103 bytes, so keep it short |
 | `POLPO_TIMEOUT` | `300000` | Approval timeout in ms (default 5 min) |
 | `POLPO_MIND` | `0` | Set to `1` to enable the Alien Mind (experimental) |
 | `POLPO_MIND_POLICY` | `balanced` | Mind autonomy level: `conservative` \| `balanced` \| `autonomous` |
@@ -792,6 +808,16 @@ Connect to `ws://<host>:<port>?role=agent&instanceId=<id>` as an agent, sending 
 | `POLPO_GATEWAY_DEFAULT_TIMEOUT_MS` | `1800000` | Timeout for a task that sends no `timeoutMs` (30 min) |
 | `POLPO_GATEWAY_MAX_TIMEOUT_MS` | `3600000` | Hard cap on per-task timeout (60 min) |
 | `POLPO_GATEWAY_MAX_UPLOAD_SIZE` | `26214400` | Per-upload byte cap (25 MB decoded) |
+| `POLPO_GATEWAY_SESSION_CONTROL` | off | `1` lets gateway callers start, take over and continue sessions |
+| `POLPO_GATEWAY_APPROVALS` | off | `1` lets a caller put the approvals of the sessions it drives to you and bring back your answer |
+| `POLPO_GATEWAY_BROWSER` | off | `1` lets a caller start browser sessions in your Chrome (needs the two above) |
+| `POLPO_GATEWAY_MESSAGES` | off | `1` lets a caller send messages to live sessions, held until you let them through at the dashboard |
+| `POLPO_GATEWAY_MESSAGE_SENDERS` | empty | Sender principals whose messages skip the hold, or `*` for every sender (the name is a claim: anyone with the key can give it) |
+| `POLPO_GATEWAY_MESSAGES_DESK` | off | `1` also delivers messages to Claude sessions open in VSCode or a terminal, through the SessionStart and Stop hooks `polpo hooks` prints |
+| `POLPO_GATEWAY_MESSAGE_TTL_MINUTES` | `60` | Minutes a message may wait before it expires |
+| `POLPO_BROWSER_SITES_FILE` | `~/.config/polpo/browser-sites.json` | Per-site commit levels (`free`, `plan`, `every-commit`) and the browser tools you unlock; mode 0600 |
+| `POLPO_BROWSER_GRANT_MAX_MINUTES` | `15` | Longest grant a browser plan can get (1 to 60) |
+| `POLPO_BROWSER_SCREENSHOT_MAX_BYTES` | `5242880` | Largest screenshot a browser plan may attach |
 
 ## Testing
 

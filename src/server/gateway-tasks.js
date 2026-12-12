@@ -34,6 +34,8 @@ const VALID_AGENT_TYPES = new Set(['claude', 'codex', 'gemini', 'opencode', 'pi'
 // minutes was too short for real delegated work (security sweeps, job
 // scans), and the old 30 min cap silently cut callers that asked for 40.
 const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000;      // 30 min
+// A dashboard card shows about 60 characters; this only bounds the input.
+const MAX_TITLE_CHARS = 120;
 const MAX_TIMEOUT_MS_DEFAULT = 60 * 60 * 1000;  // 60 min
 const TASK_TTL_MS = 5 * 60 * 1000;              // keep completed tasks for 5 min
 
@@ -174,12 +176,15 @@ class GatewayTaskManager extends EventEmitter {
       userAgent: userAgent,
       agentType: args.agentType,
       model: args.model,
+      title: args.title,
       cwd: args.cwd,
       prompt: args.prompt,
       timeoutMs: args.timeoutMs,
       captureArtifacts: args.captureArtifacts,
       requesterFingerprint: requesterFingerprint,
       status: 'starting',
+      // Background tasks the agent is waiting on; 0 while it is working.
+      backgroundTasks: 0,
       output: '',
       result: null,
       error: null,
@@ -224,9 +229,11 @@ class GatewayTaskManager extends EventEmitter {
       userAgent: t.userAgent || null,
       agentType: t.agentType,
       model: t.model || null,
+      title: t.title || null,
       cwd: t.cwd,
       prompt: t.prompt,
       status: t.status,
+      backgroundTasks: t.backgroundTasks || 0,
       output: t.output,
       result: t.result,
       error: t.error,
@@ -241,6 +248,7 @@ class GatewayTaskManager extends EventEmitter {
    * Subscribe to live events for a task. Returns an unsubscribe function.
    * Callback receives { type, data } where type is one of:
    *   - 'chunk'    : { text }
+   *   - 'background' : { tasks }  (agent waits on N background tasks; 0 = continuing)
    *   - 'approval' : { request }  (always followed by task failure)
    *   - 'done'     : { result, output, durationMs }
    *   - 'error'    : { message }
@@ -315,6 +323,7 @@ class GatewayTaskManager extends EventEmitter {
       'attachments=' + (task.attachments ? task.attachments.length : 0),
       'capture-artifacts=' + !!task.captureArtifacts,
       'permission-mode=' + this.permissionMode,
+      'timeout-ms=' + task.timeoutMs,
     ];
     log.info(parts.join(' '));
   }
@@ -415,6 +424,9 @@ class GatewayTaskManager extends EventEmitter {
       onSpawn: (agentInstanceId) => {
         task.agentInstanceId = agentInstanceId;
         this._agentToTask.set(agentInstanceId, task.id);
+        // Ties the task to the instance id the agent's own lines carry.
+        log.info('task=' + task.id + ' instance=' + agentInstanceId);
+        if (task.title) this.instanceManager.setTitle(agentInstanceId, task.title);
       },
       onStatus: (next) => {
         // Only forward the 'running' transition. Terminal states arrive
@@ -430,6 +442,14 @@ class GatewayTaskManager extends EventEmitter {
         // gateway needs an authoritative buffer for the final result snapshot.
         task.output += (task.output ? '\n' : '') + text;
         this._fanout(task, 'chunk', { text });
+      },
+      onBackground: (count) => {
+        // The agent ended a turn with background work still running and
+        // will continue when it finishes; the task stays running. Tells a
+        // caller why the stream goes quiet, and when it picks up again.
+        task.backgroundTasks = count;
+        log.info('task=' + task.id + ' background_tasks=' + count);
+        this._fanout(task, 'background', { tasks: count });
       },
       onApproval: (approvalReq) => {
         // Surface to subscribers before the runner finalises with
@@ -675,20 +695,12 @@ function resolveTaskTimeout(requested, limits) {
   return Math.min(wanted, maxTimeoutMs);
 }
 
-function validateInput(input, maxTimeoutMs, defaultTimeoutMs) {
-  if (!input || typeof input !== 'object') {
-    const err = new Error('invalid_body');
-    err.code = 'invalid_body';
-    throw err;
-  }
-  const { agentType, cwd, prompt, timeoutMs, client, attachments, captureArtifacts, model } = input;
-
-  if (typeof agentType !== 'string' || !VALID_AGENT_TYPES.has(agentType)) {
-    const err = new Error('invalid_agentType');
-    err.code = 'invalid_agentType';
-    err.validTypes = Array.from(VALID_AGENT_TYPES);
-    throw err;
-  }
+/**
+ * The working directory a caller asked for: an absolute path to an
+ * existing directory polpo can enter. Shared by /v1/tasks and
+ * POST /v1/instances. Throws an error whose code the gateway maps to 400.
+ */
+function checkCwd(cwd) {
   if (typeof cwd !== 'string' || !cwd.trim()) {
     const err = new Error('invalid_cwd');
     err.code = 'invalid_cwd';
@@ -726,6 +738,56 @@ function validateInput(input, maxTimeoutMs, defaultTimeoutMs) {
     // Unknown stat error — surface it
     throw statErr;
   }
+  return trimmedCwd;
+}
+
+/** An optional model name: opaque, at most 200 characters, no control characters. */
+function checkModel(model) {
+  if (model === undefined || model === null) return;
+  if (typeof model !== 'string' || model.length === 0 || model.length > 200) {
+    const err = new Error('invalid_model');
+    err.code = 'invalid_model';
+    throw err;
+  }
+  // Defence in depth: refuse newlines / control chars / null bytes so
+  // the value can't break out of the env-var or CLI-arg passing
+  // context downstream. The agent-specific charset for valid models
+  // is much narrower than this, but those agents will reject unknown
+  // models on their own.
+  if (/[\x00-\x1f\x7f]/.test(model)) {
+    const err = new Error('invalid_model');
+    err.code = 'invalid_model';
+    throw err;
+  }
+}
+
+/** An optional card title: at most MAX_TITLE_CHARS, no control characters. */
+function checkTitle(title) {
+  if (title === undefined || title === null) return;
+  if (typeof title !== 'string' || !title.trim() || title.trim().length > MAX_TITLE_CHARS
+      || /[\x00-\x1f\x7f]/.test(title)) {
+    const err = new Error('invalid_title');
+    err.code = 'invalid_title';
+    err.limit = MAX_TITLE_CHARS;
+    throw err;
+  }
+}
+
+function validateInput(input, maxTimeoutMs, defaultTimeoutMs) {
+  if (!input || typeof input !== 'object') {
+    const err = new Error('invalid_body');
+    err.code = 'invalid_body';
+    throw err;
+  }
+  const { agentType, cwd, prompt, timeoutMs, client, attachments, captureArtifacts, model, title } = input;
+
+  if (typeof agentType !== 'string' || !VALID_AGENT_TYPES.has(agentType)) {
+    const err = new Error('invalid_agentType');
+    err.code = 'invalid_agentType';
+    err.validTypes = Array.from(VALID_AGENT_TYPES);
+    throw err;
+  }
+  checkCwd(cwd);
   if (typeof prompt !== 'string' || !prompt.trim()) {
     const err = new Error('invalid_prompt');
     err.code = 'invalid_prompt';
@@ -754,23 +816,11 @@ function validateInput(input, maxTimeoutMs, defaultTimeoutMs) {
   // The gateway treats this as an opaque string; the agent code is
   // responsible for interpreting it. Cap length to keep the spawn-log
   // line bounded and to refuse pathological inputs.
-  if (model !== undefined && model !== null) {
-    if (typeof model !== 'string' || model.length === 0 || model.length > 200) {
-      const err = new Error('invalid_model');
-      err.code = 'invalid_model';
-      throw err;
-    }
-    // Defence in depth: refuse newlines / control chars / null bytes so
-    // the value can't break out of the env-var or CLI-arg passing
-    // context downstream. The agent-specific charset for valid models
-    // is much narrower than this, but those agents will reject unknown
-    // models on their own.
-    if (/[\x00-\x1f\x7f]/.test(model)) {
-      const err = new Error('invalid_model');
-      err.code = 'invalid_model';
-      throw err;
-    }
-  }
+  checkModel(model);
+
+  // title: optional, shown on the task's dashboard card instead of the
+  // prompt's opening, which a caller often shares across many tasks.
+  checkTitle(title);
 
   // attachments: optional array of { uploadId }
   let resolvedAttachments = [];
@@ -827,6 +877,7 @@ function validateInput(input, maxTimeoutMs, defaultTimeoutMs) {
     attachments: resolvedAttachments,
     captureArtifacts: !!captureArtifacts,
     model: typeof model === 'string' ? model.trim() : null,
+    title: typeof title === 'string' ? title.trim() : null,
   };
 }
 
@@ -842,4 +893,7 @@ module.exports = {
   MAX_TIMEOUT_MS_DEFAULT,
   TASK_TTL_MS,
   resolveTaskTimeout,
+  checkCwd,
+  checkTitle,
+  checkModel,
 };

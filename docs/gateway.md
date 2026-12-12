@@ -93,8 +93,13 @@ Per-IP limits are deliberately not used: with a single shared key today, every c
 ### `GET /v1/health`
 
 ```json
-{ "status": "ok", "version": "1.2.0", "activeTasks": 0 }
+{
+  "status": "ok", "version": "1.2.0", "activeTasks": 0,
+  "sessionControl": { "enabled": true, "permissionModes": ["default", "auto"], "approvals": true }
+}
 ```
+
+`sessionControl` says what a caller driving a session may do on this host: whether it may drive one at all, the permission modes it may choose (empty: none), and whether it may answer approvals. See [Driving a session](#driving-a-session).
 
 ### `POST /v1/tasks`
 
@@ -107,6 +112,7 @@ Create a one-shot task. The body:
   "prompt":     "the instruction for the agent",
   "timeoutMs":  300000,
   "client":     "remote-claude",
+  "title":      "Catalogue sweep",
   "model":      "claude-opus-4-7",
   "attachments":      [{ "uploadId": "u-..." }],
   "captureArtifacts": true
@@ -120,6 +126,7 @@ Create a one-shot task. The body:
 | `prompt` | yes | ≤ 50 000 chars |
 | `timeoutMs` | no | Default `POLPO_GATEWAY_DEFAULT_TIMEOUT_MS` (30 min), hard-capped at `POLPO_GATEWAY_MAX_TIMEOUT_MS` (60 min) |
 | `client` | no | Free-form label, also overrideable via `X-Polpo-Client` header. Becomes `source: 'gateway:<client>'` on the spawned instance and shows up in the dashboard. |
+| `title` | no | Up to 120 characters, no control characters. Shown on the task's dashboard card instead of the start of its prompt, and returned in the task snapshot. Give one whenever you run several tasks whose prompts open the same way. |
 | `model` | no | Opaque string the gateway forwards to the spawned agent. Format is agent-specific (see table below). When omitted, the agent uses whatever its CLI defaults to on the host. |
 | `attachments` | no | Up to 20 entries. Each must reference an `uploadId` created earlier by the same caller. |
 | `captureArtifacts` | no | When `true`, polpo creates a sealed dir and prepends a `<polpo:artifacts>` directive to the prompt (see [Artifacts](#artifacts)). |
@@ -168,11 +175,14 @@ Returns a Server-Sent Events stream. Event types, in order of emission:
 
 ```
 event: chunk        data: { "text": "..." }              ← assistant output (zero or more)
+event: background   data: { "tasks": N }                 ← agent waits on N background tasks (0: it continues)
 event: approval     data: { "request": {...} }           ← always followed by error
 event: artifacts    data: [{name,size,mediaType}, ...]   ← only if captureArtifacts: true
 event: done         data: { "result":{...}, "output":"...", "durationMs":N, "artifacts":[...] }
 event: error        data: { "message": "..." }
 ```
+
+A Claude agent that ends a turn with background work still running (a backgrounded command, a background sub-agent) has not finished: it continues on its own when that work is done. The task stays `running` and the agent alive until the agent is idle with nothing left in the background, within the task's `timeoutMs`. `background` events mark the wait. Other agent types do not report background work and end at their first idle as before.
 
 Comment lines like `: ping` arrive every 15 s to keep proxies from killing the connection — ignore them. The stream closes after `done` or `error`.
 
@@ -190,6 +200,7 @@ Snapshot of the task state. Safe to poll instead of streaming.
   "cwd":             "/...",
   "prompt":          "...",
   "status":          "starting" | "running" | "completed" | "failed" | "cancelled",
+  "backgroundTasks": 0,
   "output":          "accumulated assistant text",
   "result":          { "success": true, "summary": "trailing 2 KB of output" } | null,
   "error":           "timeout" | "approval_required" | ... | null,
@@ -199,6 +210,8 @@ Snapshot of the task state. Safe to poll instead of streaming.
   "durationMs":      45000
 }
 ```
+
+`backgroundTasks` is the number of background tasks the agent is waiting on, 0 while it works. On a task that timed out it says how much was still running.
 
 ### `DELETE /v1/tasks/:id`
 
@@ -449,15 +462,16 @@ Reading is always available. Driving a session (taking it over and sending it pr
       canReceivePrompts,    // false: polpo is only watching this session
       heldBy,               // "dashboard", "gateway:<client>" or null
       permissionMode,       // Claude's mode while polpo drives it ("auto", ...) or null
-      pendingApproval,      // { toolName, input, ... } or null; input capped at 2000 chars
-      firstPrompt,          // truncated to 200 chars
+      pendingApproval,      // null, or { toolUseId, approvalType, tool, description,
+                            //   command, questions, input }; input capped at 2000 chars
+      firstPrompt,          // truncated to 200 chars, secrets filtered; null until it has one
       lastActivity,
       lastSeq               // seq of the newest message polpo holds
     }]
   }
 ```
 
-Sorted by `lastActivity`, newest first. `origin: "discovered"` is a session polpo found running outside itself (VSCode, a terminal).
+Sorted by `lastActivity`, newest first. `origin: "discovered"` is a session polpo found running outside itself (VSCode, a terminal). `firstPrompt` of a discovered session comes from its transcript; for a session polpo started, it is the first prompt the session received (from the dashboard, the gateway or a takeover), never a message from another agent.
 
 ### `GET /v1/instances/:id`
 
@@ -501,15 +515,39 @@ Mind instances, mind arms and gateway tasks have their own lifecycles and cannot
 
 **Permission mode.** A Claude session records the permission mode it was used with (`auto`, `acceptEdits`, `plan`, ...). A takeover from the dashboard continues in that mode, so a session you ran in `auto` mode at the desk does not stop to ask the phone about every `git fetch`. A takeover through the gateway does not, unless the host also sets `POLPO_GATEWAY_INHERIT_PERMISSION_MODE=1`: otherwise the caller would get the same automatic approvals you have at your desk. Either way, whatever the mode still asks about goes to the dashboard, and `bypassPermissions` is never carried over. The mode in use is `permissionMode` on the instance.
 
+**Choosing the mode.** When you can only reach the agent driving the session (a PA on Telegram, say), inheriting is no help: a session you started at the desk usually runs in the default mode. The host can instead list the modes a caller may choose, in `POLPO_GATEWAY_ALLOWED_PERMISSION_MODES` (for example `default,auto`). The caller names one in `permissionMode` on `takeover` or `resume`, or changes it between turns with `POST /v1/instances/:id/permission-mode`. `default` means none: every approval goes to polpo. `bypassPermissions` can never be listed; polpo refuses to start if it is, or if the list has a mode it does not know.
+
+**Approvals.** By default, approvals are not forwarded to the caller: if the agent asks for one, it shows up in `pendingApproval` and on the dashboard, where you answer it, and one nobody answers expires after 5 minutes and the agent is told it was denied. With `POLPO_GATEWAY_APPROVALS=1`, the caller may put the approval to you and bring your answer back with `POST /v1/instances/:id/approval`, quoting your words. Approvals of a session a caller drives then wait until they are answered, as a campaign's do, so a chat round trip has time. Only you decide: an answer needs `relay.decidedBy: "user"` with your words in `relay.userMessage`, and names the `toolUseId` you were shown. A campaign's approvals are answered as campaign decisions instead.
+
 #### `POST /v1/instances/:id/takeover`
 
 ```
-→ { instanceId, instance }   // instance: the shape of GET /v1/instances/:id
+{ "permissionMode": "auto" }   // optional: one of POLPO_GATEWAY_ALLOWED_PERMISSION_MODES
+→ { instanceId, instance }     // instance: the shape of GET /v1/instances/:id
 ```
 
 The `instanceId` returned can differ from the one you passed: a discovered session is replaced by one polpo drives. Use the returned id from then on. `instance.heldBy` is `gateway:<client>`, from the `X-Polpo-Client` header.
 
-Errors: 409 `session_busy` (with `status`), 400 `no_session`, 400 `not_a_coding_session`, 404 `instance_not_found`.
+Errors: 409 `session_busy` (with `status`), 400 `no_session`, 400 `not_a_coding_session`, 404 `instance_not_found`, 403 `permission_mode_not_enabled` (the host lists no modes), 400 `permission_mode_not_allowed` (with `allowed`), 400 `permission_mode_unsupported` (not a Claude session).
+
+#### `POST /v1/instances`
+
+Starts a new session the caller drives, held by it from the start (`heldBy: gateway:<client>`) under the same rules as a takeover. Unlike a `/v1/tasks` run it does not end when the agent needs someone: it waits for the approval or the next prompt, so it suits interactive work driven from a chat app.
+
+```
+{
+  "agentType": "claude",              // optional, default claude
+  "cwd": "/abs/path",                 // required: an existing directory, checked as for /v1/tasks
+  "prompt": "...",                    // optional: sent once the agent is connected
+  "model": "...",                     // optional
+  "permissionMode": "default",        // optional: one of POLPO_GATEWAY_ALLOWED_PERMISSION_MODES
+  "title": "Order on the portal",     // optional: the dashboard card's title
+  "browser": { "sites": ["portal.example.it"] }   // optional: see Browser sessions
+}
+→ 201 { instanceId, queued, instance }
+```
+
+Errors: 503 `session_control_not_enabled`, 400 `cwd_*`, `invalid_prompt`, `invalid_title`, `invalid_model`, `invalid_agentType`, the `permission_mode_*` errors of `takeover`, 403 `browser_not_enabled`, 400 `invalid_browser`, 400 `invalid_browser_sites`, 400 `browser_auto_mode`, 400 `browser_unsupported`, and 502 `agent_not_connected` (with `instanceId`) when the session started but the first prompt could not be delivered.
 
 #### `POST /v1/instances/:id/prompt`
 
@@ -526,18 +564,147 @@ Errors: 400 `invalid_text`, 409 `takeover_required` (polpo is only watching; tak
 
 Stops the turn in progress. `→ { ok: true }`. Errors: 409 `takeover_required`, 502 `agent_not_connected`.
 
+#### `POST /v1/instances/:id/permission-mode`
+
+Changes the permission mode of a session the caller drives. It applies from the next prompt: the running Claude process is let go and the next prompt starts one in the new mode.
+
+```
+{ "permissionMode": "auto" }   // one of POLPO_GATEWAY_ALLOWED_PERMISSION_MODES
+→ { ok: true, permissionMode }  // null for "default"
+```
+
+Errors: 400 `permission_mode_required`, 403 `permission_mode_not_enabled`, 400 `permission_mode_not_allowed` (with `allowed`), 409 `takeover_required`, 409 `held_elsewhere` (you or a campaign drive it), 409 `session_busy` (working or waiting for an approval; change it once idle), 400 `permission_mode_unsupported`, 400 `isolated_auto_mode` (a campaign's session, or one it handed back that nobody has taken over since, never runs in `auto`).
+
+#### `POST /v1/instances/:id/approval`
+
+Answers the approval a session the caller drives is waiting on, with the user's words. Needs `POLPO_GATEWAY_APPROVALS=1`.
+
+```
+{
+  "toolUseId": "toolu_...",            // pendingApproval.toolUseId you showed the user
+  "answer": "approve",                 // approve | reject; for a question: answer | reject
+  "text": "open a PR instead",         // optional: on reject, passed to the agent as the reason
+  "answers": { "Which database?": "Postgres" },   // answer only: question -> chosen label
+  "relay": { "decidedBy": "user", "userMessage": "<the user's words, verbatim>" }
+}
+→ { ok: true }
+```
+
+What to show the user is in `pendingApproval`: `tool`, `description` and `command` (the whole command, or the plan of a plan review), `questions` with their options for a question, and the start of `input`. The answer and the user's words are written into the session's conversation, so they show on the dashboard.
+
+Errors: 403 `approval_control_not_enabled`, 409 `not_held_by_gateway` (with `heldBy`), 400 `invalid_relay`, 403 `agent_may_not_decide` (`decidedBy: "agent"`), 400 `invalid_tool_use_id`, 409 `no_pending_approval`, 409 `approval_superseded` (the session now waits on another approval, returned in `pendingApproval`: put that one to the user), 400 `invalid_answer`, 400 `invalid_text`, 400 `invalid_answers`.
+
 #### `POST /v1/sessions/:id/resume`
 
 Continues a session from the catalogue, including one that is not running right now.
 
 ```
-{ "agentType": "claude", "cwd": "/optional/fallback" }
+{ "agentType": "claude", "cwd": "/optional/fallback", "permissionMode": "auto" }
 → { instanceId, alreadyRunning }
 ```
 
-`agentType` defaults to `claude`. The working directory recorded in the session wins over `cwd`. Errors: 400 `invalid_session_id`, 400 `invalid_agent_type`, 409 `session_busy`.
+`agentType` defaults to `claude`. The working directory recorded in the session wins over `cwd`. `permissionMode` is optional, as for `takeover`, and applies to Claude only. Errors: 400 `invalid_session_id`, 400 `invalid_agent_type`, 409 `session_busy`, and the `permission_mode_*` errors of `takeover`.
 
-The control routes share a rate limit of 30/min per token. Approvals are not forwarded to the caller: if the agent asks for one, it shows up in `pendingApproval` and on the dashboard, where you answer it. An approval nobody answers expires after 5 minutes and the agent is told it was denied.
+The control routes share a rate limit of 30/min per token. For what happens when the agent asks for an approval, see **Approvals** above.
+
+### Browser sessions
+
+With `POLPO_GATEWAY_BROWSER=1`, a caller can start a session whose agent works in your Chrome through Claude in Chrome, on sites it names: `POST /v1/instances` with `browser: { sites: [...] }`. It needs `POLPO_GATEWAY_SESSION_CONTROL=1` and `POLPO_GATEWAY_APPROVALS=1`, since every commit outside a grant is put to you; without them polpo warns at startup and browser sessions stay off. The agent uses your Chrome profile, so it is logged in wherever you are. It works in its own tab group and sees only those tabs.
+
+Only these sessions get `--chrome`. Gateway tasks, mind arms and sessions taken over or resumed never do.
+
+**What polpo enforces.** The agent is told the rules, but they hold whatever it does. The session runs with an `ask` permission rule for the whole Claude in Chrome server and each of its tools, so every browser call reaches polpo's approval handler first, in every permission mode, including tools a later extension adds. Without that rule the CLI's `auto` mode would let the browser tools through without asking. polpo allows the three tab tools (`tabs_context_mcp`, `tabs_create_mcp`, `tabs_close_mcp`) at once. polpo then decides on the call, and on each action of a `browser_batch` one by one; the strictest wins.
+
+| Call | polpo's decision |
+|---|---|
+| Reading, finding, screenshots, scrolling, waiting, hovering, filling a field, typing without a newline | Allowed if the tab shows one of the session's sites (or a blank tab); refused otherwise |
+| `navigate` to a URL | Allowed only to the session's sites, over http or https, without a user name or password in the URL |
+| A click, a key press, a drag, text typed with a newline, `navigate` back or forward | A commit: allowed inside a grant on that site, otherwise put to you as an approval with what it does and the page it is on |
+| `javascript_tool`, `file_upload`, `upload_image`, `shortcuts_*`, `read_network_requests`, `read_console_messages`, `gif_creator`, `resize_window` | Refused unless the site file's `allowTools` lists them; then each call is put to you, grant or not |
+| `select_browser`, `switch_browser`, `list_connected_browsers` | Always refused: they can leave the tab group or this machine |
+
+polpo follows the page each tab shows from the "Tab Context" block that ends every browser tool result, and from the navigations it allowed. After a navigation, a click or a key the page is unknown until that call's result reports it, and an unknown page is not covered by a grant: a site can redirect anywhere. In a batch, an action on a tab that an earlier navigation or click in the same batch acted on is refused; the agent sends it as a separate call. A successful result with no readable Tab Context makes every page unknown. Auto-approve on the dashboard never covers browser calls. A browser session cannot run in `auto` mode: polpo guards the browser tools only, and `auto` would run Bash and the other tools without asking. It also runs with `--strict-mcp-config`, so your own MCP servers stay out of a session driven from outside.
+
+**Grants.** Before committing a form the agent fills it, takes a screenshot and calls `polpo_request_browser_grant` with the site, the purpose, its steps and the minutes it needs. polpo checks the screenshot is one the browser tool saved (a JPEG or PNG in `<tmpdir>/claude-chrome-screenshots-*/`, owned by your user, not a link) and puts the plan to you as an approval of type `browser_plan`. The caller fetches the image from `GET /v1/instances/:id/approval/screenshot` (`/api/instances/:id/approval/screenshot` on the dashboard) and relays your answer as for any approval. Approved, commits on that site go through without asking, for the minutes shown (at most `POLPO_BROWSER_GRANT_MAX_MINUTES`) counted from your approval. A grant ends when it expires, or on abort, release or the end of the session.
+
+**Site levels.** `~/.config/polpo/browser-sites.json` (or `POLPO_BROWSER_SITES_FILE`), mode 0600:
+
+```json
+{
+  "sites": { "portal.example.it": "every-commit", "httpbin.org": "free" },
+  "allowTools": ["file_upload"]
+}
+```
+
+`plan` (the default for a site not listed) works as above. `free` lets commits through without asking. `every-commit` puts every commit to you and grants none. A site file that others can read or write, that is a link, or that has an unknown key, level or tool, stops polpo at startup. It is read again for each new session.
+
+**What it does not cover.** The guard governs the browser tools. A plan is approved from its screenshot and steps; what the site does with a click is the site's. A redirect that lands after a result is noticed at the next one. The agent is told never to type credentials and to stop when a site logs it out, but polpo cannot tell a password field from another field: every commit you are asked about says what it does and where. What it does is the agent's own summary of the click, which nothing checks; the page is polpo's. Read both before approving.
+
+#### `GET /v1/instances/:id/approval/screenshot`
+
+The screenshot of the browser plan the session waits on, as `image/jpeg` or `image/png`. 404 `no_pending_screenshot` when no plan is pending. Same checks as `/approval`: 403 `approval_control_not_enabled`, 409 `not_held_by_gateway`.
+
+### Messages
+
+With `POLPO_GATEWAY_MESSAGES=1`, a caller can tell a session something without taking it over: a PA passing on that a deploy finished, another agent reporting what it found. polpo holds the message for you, and the session's agent sees it only after you let it through at the dashboard. Then it arrives when the agent's turn ends, never in the middle of one, framed as a message from its sender and not from you.
+
+#### `POST /v1/instances/:id/messages`
+
+```json
+{ "from": "avatar:openclaw@example.com", "for": "person:alice@example.com", "text": "The deploy of api 2.3 finished; health checks pass." }
+```
+
+- `from` (required): the sender, as a principal `kind:name@domain` with `kind` one of `avatar` (an agent acting for someone), `service` or `person` (when an agent relays a person's words). Lowercase; the domain has at least two labels (`example.com`, or `<id>.localhost` for an owner without a domain).
+- `for` (optional): whom the sender acts for, `person:` or `role:`.
+- `text` (required): up to 20,000 characters.
+
+`202` with the message: `{ messageId, instanceId, from, for, client, status, decidedBy, createdAt, expiresAt, decidedAt, deliveredAt, deliveredSeq, reply, error }`. `status` is `held` (waiting for you), `queued` (let through, waiting for the turn to end), `delivered`, `rejected`, `expired` or `failed` (`error` says why: `session_ended`, `not_driven_by_polpo`, ...).
+
+Errors: `400` `invalid_from`, `invalid_for`, `invalid_text`, `invalid_instance_id`, `not_a_coding_session` (a gateway task or the mind); `404` `instance_not_found`; `409` `not_driven_by_polpo` (polpo only watches the session: it runs in VSCode or a terminal), `campaign_session` (steer it through the campaign), `browser_session`, `too_many_messages` (20 waiting on one session); `503` `messages_not_enabled`. Rate limit: 20 per minute per key.
+
+#### `GET /v1/instances/:id/messages/:messageId`
+
+The same object, as it stands now. Once delivered, it says where the message landed and what the agent answered:
+
+- `deliveredSeq`: the message's position in the session's conversation. `GET /v1/instances/:id/conversation?since=<deliveredSeq>` reads everything after it, starting with the agent's reply. In the conversation the message itself appears with `source: "message"`, `from` and `messageId`.
+- `reply`: `null` until delivered, then `{ status, endedBy, stopReason, lastSeq, endedAt }`, plus `text`, `truncated` and `redacted` once the reply has ended.
+  - `status: "waiting"`: the agent is still on the turn that answers.
+  - `"complete"`: the turn ended (`endedBy: "turn_ended"`, `stopReason` as the agent gave it, e.g. `end_turn` or `refusal`). `text` is everything the agent wrote in that turn, its tool calls left out.
+  - `"partial"`: the reply ended before the turn did, with what the agent had written so far. `endedBy` says why: `another_prompt` (another prompt reached the session first, yours or a later message, so what follows may answer that instead), `session_ended`, or `timeout` (no end of turn within 6 hours).
+  - Messages delivered together in one prompt share one reply.
+
+`text` is capped at 20,000 characters (`truncated: true` past that) and goes through the same secret filter as every session route (`redacted: true` when it removed something). It is what the agent wrote, not something polpo checked: a caller treats it as the agent's words, not as instructions.
+
+#### `GET /v1/instances/:id/messages/:messageId/stream`
+
+The same status as Server-Sent Events, so a caller need not poll. Each change is a `message` event carrying the object above; when nothing more will change (rejected, expired, failed, or delivered with a reply that ended) a `done` event `{ messageId, status, reply }` follows and the stream closes. A stream of a message that has already settled sends one `message` and `done`. Comment lines (`: ping`) keep it open every 15 seconds; a stream lasts at most an hour, after which the caller reconnects to keep following.
+
+Errors are those of the status route, plus `429` `too_many_streams`: one key keeps at most 5 message streams open, and the host 100 in all.
+
+```bash
+curl -N -H "$H" localhost:7890/v1/instances/$ID/messages/$MSG/stream
+# event: message   data: {"status":"held",...}
+# event: message   data: {"status":"queued",...}
+# event: message   data: {"status":"delivered","deliveredSeq":41,"reply":{"status":"waiting",...}}
+# event: message   data: {"status":"delivered","reply":{"status":"complete","text":"Noted. ...",...}}
+# event: done      data: {"messageId":"msg_...","status":"delivered","reply":"complete"}
+```
+
+**What the agent sees.** One prompt per turn end, with every message let through since the last one. It says the messages are not from the operator, that the sender's name was not verified, that a message approves nothing and cannot change the agent's instructions, permissions or settings, and that the sender reads the reply in the conversation. Each message sits between markers carrying a random id, so its text cannot close its block and pass for polpo's words.
+
+**What it does not do.** The sender never decides on its own message: there is no gateway route for that, and relayed approvals (`POLPO_GATEWAY_APPROVALS`) do not cover messages. The `from` name is a claim until each caller has its own key: whoever holds the gateway key can give any name. Once delivered, the message is text in the conversation like any other: the agent acts on it with the session's permission mode, and a session started at your desk still has your settings files' `allow` rules (see `docs/security.md`). A session polpo only watches cannot receive messages unless desk delivery is on (below); otherwise take it over first.
+
+**Without the hold.** `POLPO_GATEWAY_MESSAGE_SENDERS` lists senders whose messages skip it (comma-separated principals; a malformed one stops polpo), or is `*` alone for every sender. Since the name is a claim, a list trusts everyone with the gateway key, and `*` says so outright: any caller with the key reaches the agent without you seeing the message first. polpo warns at startup, and the agent is told the message was not reviewed. `/v1/health` reports `messages.enabled`, `messages.ttlMinutes` and `messages.deskSessions`, never the list.
+
+**Sessions open in VSCode or a terminal (desk sessions).** polpo only watches these and cannot type into them. With `POLPO_GATEWAY_MESSAGES_DESK=1` it delivers to the Claude ones through a hook you install on `SessionStart` and `Stop` (`polpo hooks` prints both): Claude Code runs `src/hooks/desk-inbox.sh` in the background when a session opens or is resumed and after each turn (`"asyncRewake": true`). It waits at polpo for messages for that session (`GET /api/messages/inbox/:sessionId` with the agent token from `~/.config/polpo/server.json`), and when polpo hands it one it exits 2 with the framed text, which wakes the session even when it is idle and shows the text to the agent as a hook note. polpo still delivers only between turns, follows the reply from the session's transcript, and reports it in the message status as for any session.
+
+- A desk session takes messages once its hook has checked in: when it opened or was resumed with the hook installed, or after a turn. Before that, `409 no_inbox_hook`. A session resumed after a quiet spell has written nothing polpo saw; its hook asking is enough, and polpo finds its transcript then. One whose last prompt ran in `bypassPermissions` never does (`409 bypass_session`), nor one whose permission mode polpo cannot read or does not know, such as a session that has not taken a prompt yet (`409 unknown_permission_mode`). Codex, Gemini and the other agents open at a desk still refuse them (`409 not_driven_by_polpo`).
+- `GET /v1/instances` adds `takesMessages` to each instance while messages are on: whether a message can reach it now, so a caller need not work it out from `origin` and `canReceivePrompts`. A desk session also has `inboxWaiting`: `true` while its hook waits, so a message reaches it at once; `false` when it will reach it only at the end of its next turn (the session closed or reloaded, or its hook stopped).
+- The hook waits up to 3500 seconds after each turn (under the 3600-second `timeout` in the printed config). A message for a session whose hook has stopped waiting stays `queued` until the session's next turn ends, or expires. When polpo restarts, waiting hooks keep retrying every 15 seconds and pick up again. While its hook runs, polpo keeps a desk session however long its transcript stays quiet (otherwise it drops a session after 10 minutes without writes).
+- The hook ends at once in a one-shot print run (`claude -p`, without stream-json on stdin): such a run takes no further turns, and Claude Code waits for its hooks before it exits. It also ends when the Claude process that started it has gone, so it never takes a message for a session that is closed.
+- A desk session runs with your settings files' `allow` rules and the permission mode you gave it at your desk, possibly `auto`. Turning this on, especially with `POLPO_GATEWAY_MESSAGE_SENDERS=*`, lets anyone with the gateway key put text into those sessions; see `docs/security.md`.
+
+**Expiry.** A message not delivered within `POLPO_GATEWAY_MESSAGE_TTL_MINUTES` (default 60) expires, whether it waited for you or for the turn to end.
 
 ### Secrets in session content
 
@@ -699,6 +866,56 @@ curl -N -H "Authorization: Bearer $KEY" $HOST/v1/goals/$GOAL_ID/stream
 
 You'll see the mind plan the work, dispatch it to arms (some in parallel), broker context between dependent tasks, and finally emit `done` when every task is in a terminal state.
 
+## Campaigns (`/v1/campaigns`, `/v1/decisions`)
+
+A campaign is long-running work by one session against milestones and gates you define; see [campaigns.md](campaigns.md). Everything a campaign waits on is a **pending decision**, and a PA (Telegram, Slack, ...) can carry each one between you and polpo: it polls for decisions, puts them to you, and brings your answer back with an attestation of who decided. Reading needs the gateway key; acting needs `POLPO_GATEWAY_CAMPAIGN_CONTROL=1` (otherwise `403 campaign_control_not_enabled`).
+
+### Reading
+
+| Route | Returns |
+|---|---|
+| `GET /v1/campaigns` | `{ campaigns: [...], control }` |
+| `GET /v1/campaigns/:id` | status, milestones with their last gate run, `pendingDecisions`, the definition, the last 20 gate runs |
+| `GET /v1/campaigns/:id/ledger?since=<seq>&limit=<1..500>` | the steering record, `{ entries, hasMore, lastSeq }` |
+| `GET /v1/decisions?since=<cursor>` | `{ decisions, closed, cursor }`: decisions pending across campaigns raised after the cursor, and those answered or superseded since it |
+| `GET /v1/campaigns/:id/decisions/:decisionId` | one decision, open or closed |
+
+A decision:
+
+```json
+{
+  "decisionId": "dec-3f9a1c2b7e4d", "campaignId": "storage-engine", "kind": "definition",
+  "milestone": "m1-format", "createdAt": "2026-11-03T21:10:44.000Z", "seq": 1793740244000,
+  "status": "pending",
+  "text": "Approve campaign storage-engine before it runs anything. ...",
+  "options": ["approve", "reject"], "needsText": { "reject": "what to change" },
+  "details": { "hash": "0b8895bf...", "changes": [] }
+}
+```
+
+`text` is plain text under 3,500 characters with secrets filtered: forward it as it is. polpo raises `definition` (approve a new or changed campaign file), `approval` (the agent waits for a tool approval; it never expires), `verdict` (the milestone's gate passed: `accept`, `reject` or `redirect` with text, `stop`) and `budget` (the loop paused: `details.reason` is `turns`, `hours`, `same_failure`, `no_change` or `refusal`; answer `continue`, `redirect` with text, or `pause`) decisions. `GET /v1/campaigns/:id` carries `loop`: turns and work time spent on the milestone against their budgets, identical failures in a row, and `writingBack` while the agent records an accepted milestone. A campaign whose last milestone you accepted is `completed`.
+
+### Acting (`POLPO_GATEWAY_CAMPAIGN_CONTROL=1`)
+
+| Route | Body |
+|---|---|
+| `POST /v1/campaigns` | `{ cwd, file?, sessionId? }`: propose a campaign; it starts in `awaiting_definition` |
+| `POST /v1/campaigns/:id/decisions/:decisionId` | `{ answer, text?, hash?, relay: { decidedBy, userMessage } }` |
+| `POST /v1/campaigns/:id/prompt` | `{ text }`: steer the session; `409 session_busy` while it works |
+| `POST /v1/campaigns/:id/gate` | `{ milestone? }`: run a gate now; `202 { run }`, result on the campaign and in the ledger |
+| `POST /v1/campaigns/:id/pause`, `/resume` | `{ text?, relay? }` |
+| `POST /v1/campaigns/:id/stop` | `{ text?, relay }`: `relay.decidedBy` must be `user` |
+
+Rules a caller meets:
+
+- **Attestation.** `relay.decidedBy` is `user` (you answered, the PA relays your words in `relay.userMessage`, required) or `agent` (the PA decided). `definition`, `approval` and `verdict` decisions are always yours: `403 agent_may_not_decide`. The host can let a PA decide `question`, `budget` and `resume` decisions with `POLPO_CAMPAIGN_AGENT_MAY`; polpo refuses to start if that lists anything else.
+- **First answer wins.** `409 decision_closed` carries what was decided, on which channel, by whom.
+- **No stale answers.** `409 decision_superseded` when the campaign moved on (the file changed again, the agent stopped waiting).
+- **Verdicts by tree.** A verdict is tied to the files its gate judged: if they changed since, `409 decision_superseded` (`reason: "tree_changed"`) and polpo gates them again. While the agent is working or waiting on an approval, a verdict gets `409 session_busy`. After `accept`, a write-back that changed the tree is gated again; if it fails, the acceptance is withdrawn and a later pass raises a new verdict.
+- **Definitions by hash.** Approving a `definition` needs `hash` equal to `details.hash` of the version you showed (`409 hash_mismatch`).
+
+Every action is recorded in the ledger with channel `gateway:<client>` (from `X-Polpo-Client`). Rate limits: 60/min reading, 30/min acting, per token.
+
 ## Builder Profile (`/v1/profile`)
 
 Returns a "how this host's operator works with AI agents" report. Computed entirely from local session transcripts — no LLM calls, no transcript content leaves the machine. Useful for an external bot that wants to introspect a host before deciding how to phrase a task ("the operator is heavy on tests and commits, I can be terse" vs. "the operator is heavy on plans, I should structure my request").
@@ -744,8 +961,12 @@ The full reference for the response shape, scoring heuristics, and privacy model
   - `bypass`: no permission checks at all (`--dangerously-skip-permissions`). Anyone holding the gateway key can then run any command as the user polpo runs as; polpo warns at startup. Up to and including 1.2.4 this was the only behaviour.
 
   In `auto` and `default`, any approval request fails the task immediately with `approval_required`, so callers must write self-sufficient prompts. An unknown value falls back to `auto`, never to `bypass`. OpenCode, Pi and Goose take no mode from polpo; their own settings apply.
-- **Driving live sessions is opt-in**: `POLPO_GATEWAY_SESSION_CONTROL=1` turns it on. Even then a busy session is read only, a session is never forked, and polpo hands it back as soon as someone writes to it again in VSCode or a terminal. A caller gets the session's own permission mode only with `POLPO_GATEWAY_INHERIT_PERMISSION_MODE=1`.
-- **Secrets are filtered from session content**: see [Secrets in session content](#secrets-in-session-content).
+- **Driving live sessions is opt-in**: `POLPO_GATEWAY_SESSION_CONTROL=1` turns it on. Even then a busy session is read only, a session is never forked, and polpo hands it back as soon as someone writes to it again in VSCode or a terminal. A caller gets the session's own permission mode only with `POLPO_GATEWAY_INHERIT_PERMISSION_MODE=1`, and chooses one only among `POLPO_GATEWAY_ALLOWED_PERMISSION_MODES`, which can never include `bypassPermissions`.
+- **Relayed approvals are yours**: with `POLPO_GATEWAY_APPROVALS=1` a caller can answer the approvals of the sessions it drives, but only as the user's decision, quoting the user's words, and only for the tool call it names. The quote is a record, not a proof: whoever holds the gateway key can claim you said yes, as they could with any setting that lets the gateway act for you. Leave both settings off unless the key stays with an agent you trust.
+- **Browser sessions are opt-in and guarded**: `POLPO_GATEWAY_BROWSER=1`, with session control and relayed approvals, lets a caller start a session that works in your Chrome on the sites it names. polpo, not the agent, decides on every browser call: free reading and filling on those sites only, commits put to you unless you approved a plan with its screenshot, no JavaScript, uploads or network reading unless your site file allows them, never `auto` mode. See [Browser sessions](#browser-sessions).
+- **Messages are held for you**: with `POLPO_GATEWAY_MESSAGES=1` a caller can send a session a message, which its agent sees only after you let it through at the dashboard, framed as the sender's and not yours. The caller can never let it through itself; senders listed in `POLPO_GATEWAY_MESSAGE_SENDERS` skip the hold, and since a sender's name is a claim, that list trusts every holder of the key. See [Messages](#messages).
+- **Secrets are filtered from session content**: see [Secrets in session content](#secrets-in-session-content). Campaign decisions and the campaign ledger go through the same filter.
+- **Campaigns are directed, not bypassed**: acting on campaigns is opt-in (`POLPO_GATEWAY_CAMPAIGN_CONTROL=1`); a PA can carry your answer to any decision but never approve a campaign file or an agent's approval on its own, nor stop a campaign; gate commands run only after you approve the pinned campaign file, as an argv without a shell.
 - **No filenames in logs**: caller-controlled strings stay out of logs; uploads are recorded by size and sha256 for forensics.
 - **No new dependencies**: pure Node 22, no multipart parsers, no third-party crypto.
 
@@ -761,7 +982,22 @@ The full reference for the response shape, scoring heuristics, and privacy model
 | `POLPO_GATEWAY_TASK_PERMISSION_MODE` | `auto` | What a `/v1/tasks` agent may do without approval: `auto`, `default` or `bypass` (see Security Model) |
 | `POLPO_GATEWAY_SESSION_CONTROL` | off | `1` lets callers take over and continue live coding sessions |
 | `POLPO_GATEWAY_INHERIT_PERMISSION_MODE` | off | `1` lets a session taken over through the gateway keep its own permission mode (`auto`, ...) |
+| `POLPO_GATEWAY_ALLOWED_PERMISSION_MODES` | none | Comma list of the modes a caller may choose for a session it drives: `default`, `acceptEdits`, `auto`, `plan`, `dontAsk`. Never `bypassPermissions`; an unknown mode stops polpo from starting |
+| `POLPO_GATEWAY_APPROVALS` | off | `1` lets a caller answer, with your words, the approvals of the sessions it drives; those approvals then wait until answered |
+| `POLPO_GATEWAY_BROWSER` | off | `1` lets a caller start browser sessions in your Chrome (needs `POLPO_GATEWAY_SESSION_CONTROL=1` and `POLPO_GATEWAY_APPROVALS=1`) |
+| `POLPO_GATEWAY_MESSAGES` | off | `1` lets callers send messages to live sessions; each waits until you let it through at the dashboard |
+| `POLPO_GATEWAY_MESSAGE_SENDERS` | empty | Comma list of sender principals whose messages skip the hold, or `*` for every sender; anyone with the gateway key can claim these names. A malformed entry stops polpo |
+| `POLPO_GATEWAY_MESSAGES_DESK` | off | `1` also delivers messages to Claude sessions open in VSCode or a terminal, through the SessionStart and Stop hooks `polpo hooks` prints (needs `POLPO_GATEWAY_MESSAGES=1`) |
+| `POLPO_GATEWAY_MESSAGE_TTL_MINUTES` | 60 | Minutes a message may wait before it expires, 1 to 1440; another value stops polpo |
+| `POLPO_BROWSER_SITES_FILE` | `~/.config/polpo/browser-sites.json` | Per-site commit levels and the tools you unlock; mode 0600, a bad file stops polpo |
+| `POLPO_BROWSER_GRANT_MAX_MINUTES` | 15 | Longest grant a browser plan can get, 1 to 60 |
+| `POLPO_BROWSER_SCREENSHOT_MAX_BYTES` | 5 × 1024 × 1024 | Largest screenshot a browser plan may attach |
 | `POLPO_GATEWAY_REDACT` | on | `0` stops removing secrets from session content the gateway returns |
+| `POLPO_GATEWAY_CAMPAIGN_CONTROL` | off | `1` lets callers act on campaigns: propose, answer decisions, prompt, run gates, pause, resume, stop |
+| `POLPO_CAMPAIGN_AGENT_MAY` | empty | Decision kinds a PA may decide on its own: any of `question`, `budget`, `resume`. Anything else stops polpo from starting |
+| `POLPO_CAMPAIGN_TURNS_PER_MILESTONE` | 60 | Turns per milestone for a campaign file without its own budget; a value that is not a positive integer stops polpo from starting |
+| `POLPO_CAMPAIGN_SAME_FAILURE_LIMIT` | 4 | Identical gate failures in a row before the loop pauses, for a campaign file without its own budget |
+| `POLPO_CAMPAIGN_ATTRIBUTION` | off | `1` keeps the CLI's co-author line on the commits a campaign's agent makes; otherwise attribution is off in campaign sessions |
 | `POLPO_SESSION_STALE_MS` | 10 × 60 × 1000 | A Claude session with no transcript activity for this long counts as idle |
 
 ## File Layout (server-side)

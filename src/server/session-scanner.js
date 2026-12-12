@@ -11,12 +11,16 @@ const path = require('path');
 const os = require('os');
 const EventEmitter = require('events');
 
+const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 class SessionScanner extends EventEmitter {
   /**
    * @param {object} options
    * @param {number} options.idleCheckInterval - ms between idle checks (default: 30s)
    * @param {number} options.idleTimeout       - ms of inactivity before marking disconnected (default: 10 min)
    * @param {string} options.projectsDir       - override projects directory
+   * @param {function(string): boolean} [options.keepAlive] - a session it
+   *   says is still open is kept however long its transcript is quiet
    */
   constructor(options = {}) {
     super();
@@ -24,6 +28,7 @@ class SessionScanner extends EventEmitter {
     this.idleCheckInterval = options.idleCheckInterval || 30 * 1000;
     this.idleTimeout = options.idleTimeout || 10 * 60 * 1000;
     this.scanInterval = options.scanInterval || 2000;
+    this.keepAlive = typeof options.keepAlive === 'function' ? options.keepAlive : null;
     this.sessions = new Map(); // sessionId -> { path, projectSlug, cwd, lastModified, registered }
     this.watchers = new Map(); // projectSlug -> fs.FSWatcher
     this.rootWatcher = null;
@@ -172,6 +177,27 @@ class SessionScanner extends EventEmitter {
   }
 
   /**
+   * Track a session by its id though its transcript has not changed since
+   * polpo started, such as one resumed after a quiet spell.
+   *
+   * @returns {boolean} whether it is tracked now
+   */
+  adopt(sessionId) {
+    if (this.closed || typeof sessionId !== 'string' || !SESSION_ID_RE.test(sessionId)) return false;
+    if (this.sessions.has(sessionId)) return true;
+    let dirs;
+    try { dirs = fs.readdirSync(this.projectsDir, { withFileTypes: true }); } catch { return false; }
+    for (const dir of dirs) {
+      if (!dir.isDirectory()) continue;
+      const filePath = path.join(this.projectsDir, dir.name, sessionId + '.jsonl');
+      if (!fs.existsSync(filePath)) continue;
+      this._handleJsonlChange(sessionId, filePath, dir.name);
+      return this.sessions.has(sessionId);
+    }
+    return false;
+  }
+
+  /**
    * Handle a JSONL file change event.
    */
   _handleJsonlChange(sessionId, filePath, projectSlug) {
@@ -289,6 +315,7 @@ class SessionScanner extends EventEmitter {
         if (!info.registered) continue;
         const elapsed = now - info.lastModified;
         if (elapsed > this.idleTimeout) {
+          if (this.keepAlive && this.keepAlive(sessionId)) continue;
           this.emit('session:inactive', {
             sessionId,
             transcriptPath: info.path,

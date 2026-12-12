@@ -202,4 +202,74 @@ describe('SessionScanner', () => {
 
     assert.equal(discovered.length, 0);
   });
+  it('keeps a quiet session a keepAlive check says is still open', async () => {
+    const projDir = path.join(projectsDir, '-home-test-project');
+    fs.mkdirSync(projDir, { recursive: true });
+    const open = crypto.randomUUID();
+    const closed = crypto.randomUUID();
+    createJsonlFile(projDir, open, '/home/test/project');
+    createJsonlFile(projDir, closed, '/home/test/project');
+
+    scanner.stop();
+    let hookRunning = true;
+    const asked = [];
+    scanner = new SessionScanner({
+      projectsDir,
+      idleCheckInterval: 50,
+      idleTimeout: 50,
+      keepAlive: (id) => { asked.push(id); return id === open && hookRunning; },
+    });
+    const inactive = [];
+    scanner.on('session:inactive', (data) => inactive.push(data.sessionId));
+    scanner.start();
+    await new Promise((r) => setTimeout(r, 400));
+    assert.deepEqual(inactive, [closed]);
+    assert.ok(scanner.has(open));
+    assert.ok(asked.includes(open));
+    // Its hook stops: the session goes like any other.
+    hookRunning = false;
+    await new Promise((r) => setTimeout(r, 200));
+    assert.deepEqual(inactive, [closed, open]);
+  });
+
+  it('adopts a session by its id though its transcript did not change', () => {
+    const projDir = path.join(projectsDir, '-home-test-project');
+    fs.mkdirSync(projDir, { recursive: true });
+    const sessionId = crypto.randomUUID();
+    const filePath = createJsonlFile(projDir, sessionId, '/home/test/project');
+    // Written long before: the scan at start leaves it alone.
+    const old = new Date(Date.now() - 60 * 60 * 1000);
+    fs.utimesSync(filePath, old, old);
+
+    const discovered = [];
+    scanner.on('session:discovered', (data) => discovered.push(data));
+    scanner.start();
+    assert.equal(scanner.has(sessionId), false);
+
+    assert.equal(scanner.adopt(sessionId), true);
+    assert.equal(discovered.length, 1);
+    assert.equal(discovered[0].sessionId, sessionId);
+    assert.equal(discovered[0].transcriptPath, filePath);
+    assert.equal(discovered[0].cwd, '/home/test/project');
+    // Once only.
+    assert.equal(scanner.adopt(sessionId), true);
+    assert.equal(discovered.length, 1);
+  });
+
+  it('adopts nothing it cannot find, and only a session id', () => {
+    const projDir = path.join(projectsDir, '-home-test-project');
+    fs.mkdirSync(projDir, { recursive: true });
+    fs.writeFileSync(path.join(projDir, 'notes.jsonl'), '{}\n');
+    const discovered = [];
+    scanner.on('session:discovered', (data) => discovered.push(data));
+    assert.equal(scanner.adopt(crypto.randomUUID()), false);
+    for (const id of ['notes', '../-home-test-project/notes', '', null, crypto.randomUUID() + '/x']) {
+      assert.equal(scanner.adopt(id), false, String(id));
+    }
+    scanner.stop();
+    const sessionId = crypto.randomUUID();
+    createJsonlFile(projDir, sessionId);
+    assert.equal(scanner.adopt(sessionId), false, 'not once stopped');
+    assert.equal(discovered.length, 0);
+  });
 });

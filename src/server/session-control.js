@@ -25,6 +25,8 @@ const MAX_MESSAGE_CHARS = 20000;
 const DEFAULT_CONVERSATION_LIMIT = 50;
 const MAX_CONVERSATION_LIMIT = 200;
 const MAX_APPROVAL_INPUT_CHARS = 2000;
+// AskUserQuestion asks a handful at most; this only bounds a malformed call.
+const MAX_QUESTIONS = 20;
 
 // Instance ids are UUIDs minted by the instance manager; anything else is
 // rejected before it reaches a lookup.
@@ -53,6 +55,10 @@ const DEFAULT_STALE_MS = 10 * 60 * 1000;
 // Never bypassPermissions: it would also skip polpo's own approval
 // prompt. 'default' (or 'manual') needs no flag.
 const INHERITABLE_PERMISSION_MODES = new Set(['acceptEdits', 'auto', 'plan', 'dontAsk']);
+// What a caller may choose for a session it drives, among the modes the
+// host allows: one of the above, or 'default' for none, which sends every
+// approval to polpo.
+const CHOOSABLE_PERMISSION_MODES = new Set(['default', ...INHERITABLE_PERMISSION_MODES]);
 
 // Assistant stop reasons that end a turn.
 const TURN_ENDED = new Set(['end_turn', 'refusal', 'max_tokens', 'stop_sequence']);
@@ -97,10 +103,51 @@ function describeApproval(approval) {
     input = capText(redact(raw), MAX_APPROVAL_INPUT_CHARS).text;
   }
   return {
+    // Which tool call this is: an answer through the gateway names it, so
+    // it cannot land on a newer approval the user was never shown.
+    toolUseId: typeof approval.toolUseId === 'string' ? approval.toolUseId : null,
+    approvalType: typeof approval.approvalType === 'string' ? approval.approvalType : 'tool',
     tool: typeof approval.tool === 'string' ? approval.tool : null,
     description: typeof approval.description === 'string' ? capText(redact(approval.description), 1000).text : null,
+    // The whole command, or the plan for a plan review.
+    command: typeof approval.command === 'string' && approval.command
+      ? capText(redact(approval.command), MAX_MESSAGE_CHARS).text
+      : null,
+    questions: describeQuestions(approval.questions),
     input: input,
+    browserPlan: describeBrowserPlan(approval.browserPlan),
   };
+}
+
+/**
+ * A browser plan waiting on the user (approvalType 'browser_plan'). Its
+ * screenshot is fetched separately, from
+ * GET /v1/instances/:id/approval/screenshot.
+ */
+function describeBrowserPlan(plan) {
+  if (!plan || typeof plan !== 'object') return null;
+  const text = (v, max) => (typeof v === 'string' ? capText(redact(v), max).text : null);
+  return {
+    site: typeof plan.site === 'string' ? plan.site : null,
+    minutes: Number.isInteger(plan.minutes) ? plan.minutes : null,
+    purpose: text(plan.purpose, 500),
+    steps: Array.isArray(plan.steps) ? plan.steps.slice(0, 20).map((st) => text(st, 300)) : [],
+    screenshot: plan.screenshot === true,
+  };
+}
+
+/** AskUserQuestion's questions, as text a caller can put to the user. */
+function describeQuestions(questions) {
+  if (!Array.isArray(questions) || !questions.length) return null;
+  const text = (v, max) => (typeof v === 'string' ? capText(redact(v), max).text : null);
+  return questions.slice(0, MAX_QUESTIONS).map((q) => ({
+    question: text(q && q.question, 1000),
+    header: text(q && q.header, 100),
+    multiSelect: !!(q && q.multiSelect),
+    options: Array.isArray(q && q.options)
+      ? q.options.slice(0, MAX_QUESTIONS).map((o) => ({ label: text(o && o.label, 200), description: text(o && o.description, 500) }))
+      : [],
+  }));
 }
 
 /**
@@ -129,6 +176,7 @@ function describeInstance(inst) {
     permissionMode: inst.permissionMode || null,
     pendingApproval: describeApproval(inst.pendingApproval),
     firstPrompt: inst.firstPrompt ? capText(redact(inst.firstPrompt), 200).text : null,
+    title: inst.title || null,
     lastActivity: inst.lastActivity || null,
     lastSeq: last && typeof last.seq === 'number' ? last.seq : 0,
   };
@@ -147,6 +195,12 @@ function serializeMessage(m) {
   if (content.truncated) out.truncated = true;
   if (clean.redacted) out.redacted = true;
   if (m.source) out.source = m.source;
+  // A message from another agent: whose it was (session-messages.js).
+  if (m.source === 'message') {
+    if (typeof m.from === 'string') out.from = m.from;
+    if (typeof m.for === 'string') out.for = m.for;
+    if (typeof m.messageId === 'string') out.messageId = m.messageId;
+  }
   if (m.toolUseId) out.toolUseId = m.toolUseId;
   if (m.isError) out.isError = true;
   if (Array.isArray(m.attachments) && m.attachments.length) {
@@ -215,6 +269,81 @@ function readTranscriptTail(filePath, maxBytes) {
   }
 }
 
+/**
+ * Parsed entries in the complete lines of a JSONL transcript from byte
+ * `start` to its end. With `align`, the first line is dropped unless
+ * `start` is 0, as it may begin mid-line.
+ *
+ * @returns {?{entries: Array<object>, next: number}} `next` is where the
+ *   last complete line ends; null when the file is unreadable or shorter
+ *   than `start`
+ */
+function readTranscriptFrom(filePath, start, align) {
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const size = fs.fstatSync(fd).size;
+    if (size < start) return null;
+    const buf = Buffer.alloc(size - start);
+    fs.readSync(fd, buf, 0, buf.length, start);
+    const lastNl = buf.lastIndexOf(0x0a);
+    if (lastNl < 0) return { entries: [], next: start };
+    const lines = buf.subarray(0, lastNl).toString('utf8').split('\n');
+    if (align && start > 0) lines.shift();
+    const entries = [];
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try { entries.push(JSON.parse(line)); } catch { /* malformed */ }
+    }
+    return { entries, next: start + lastNl + 1 };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) { try { fs.closeSync(fd); } catch {} }
+  }
+}
+
+// How far back polpo looks for a desk session's last prompt when it has
+// none on record: only prompts carry the permission mode, and a turn with
+// large tool output pushes the last one far from the end.
+const DESK_MODE_SCAN_BYTES = [TRANSCRIPT_TAIL_BYTES, 4 * 1024 * 1024, 16 * 1024 * 1024];
+const MAX_DESK_MODE_RECORDS = 500;
+
+/**
+ * The permission mode a desk session's transcript last recorded on a
+ * prompt (lastDeskPermissionMode), kept in `records` per path so that
+ * later calls read only what was appended since.
+ *
+ * @param {string} filePath
+ * @param {Map<string, {next: number, mode: ?string}>} records
+ * @returns {?string} null when none is found within the scan limit
+ */
+function deskPermissionModeIn(filePath, records) {
+  let size;
+  try { size = fs.statSync(filePath).size; } catch { records.delete(filePath); return null; }
+  const known = records.get(filePath);
+  if (known && size - known.next <= DESK_MODE_SCAN_BYTES[DESK_MODE_SCAN_BYTES.length - 1]) {
+    const read = readTranscriptFrom(filePath, known.next, false);
+    if (read) {
+      const mode = lastDeskPermissionMode(read.entries);
+      if (mode) known.mode = mode;
+      known.next = read.next;
+      return known.mode;
+    }
+  }
+  records.delete(filePath);
+  let found = null;
+  for (const limit of DESK_MODE_SCAN_BYTES) {
+    const read = readTranscriptFrom(filePath, Math.max(0, size - limit), true);
+    if (!read) return null;
+    found = { next: read.next, mode: lastDeskPermissionMode(read.entries) };
+    if (found.mode || size <= limit) break;
+  }
+  if (records.size >= MAX_DESK_MODE_RECORDS) records.delete(records.keys().next().value);
+  records.set(filePath, found);
+  return found.mode;
+}
+
 /** A turn in the main conversation, as opposed to metadata or a subagent. */
 function isConversational(entry) {
   return !!entry && (entry.type === 'user' || entry.type === 'assistant') && !entry.isSidechain;
@@ -265,15 +394,71 @@ function foreignWriterSince(entries, baselineUuid) {
  * @returns {?string}
  */
 function sessionPermissionMode(entries) {
+  const mode = lastDeskPermissionMode(entries);
+  return mode && INHERITABLE_PERMISSION_MODES.has(mode) ? mode : null;
+}
+
+/**
+ * The permission mode the session was last used with outside polpo, as
+ * recorded on its prompts, whatever it is ('bypassPermissions' included),
+ * or null when none is recorded.
+ *
+ * @returns {?string}
+ */
+function lastDeskPermissionMode(entries) {
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i];
     if (!e || e.type !== 'user' || e.isSidechain) continue;
     if (POLPO_WRITERS.has(e.entrypoint)) continue;
     if (typeof e.permissionMode !== 'string') continue;
-    return INHERITABLE_PERMISSION_MODES.has(e.permissionMode) ? e.permissionMode : null;
+    return e.permissionMode;
   }
   return null;
 }
+
+/**
+ * Parse POLPO_GATEWAY_ALLOWED_PERMISSION_MODES: the permission modes a
+ * gateway caller may choose for a session it drives. Throws on bypass and
+ * on anything unknown, so a typo cannot widen it silently.
+ * @returns {Set<string>} empty when the host allows none
+ */
+function parseAllowedPermissionModes(value) {
+  const out = new Set();
+  if (value === undefined || value === null || String(value).trim() === '') return out;
+  for (const raw of String(value).split(',')) {
+    const m = raw.trim();
+    if (!m) continue;
+    if (m === 'bypassPermissions' || m === 'bypass') {
+      throw new Error('POLPO_GATEWAY_ALLOWED_PERMISSION_MODES: "' + m + '" is never allowed: '
+        + "it would also skip polpo's own approvals");
+    }
+    if (!CHOOSABLE_PERMISSION_MODES.has(m)) {
+      throw new Error('POLPO_GATEWAY_ALLOWED_PERMISSION_MODES: unknown permission mode "' + m + '"; use '
+        + [...CHOOSABLE_PERMISSION_MODES].join(', '));
+    }
+    out.add(m);
+  }
+  return out;
+}
+
+/**
+ * The mode to run in when a caller chose one: null for 'default'.
+ * @returns {{ok: true, mode: ?string} | {ok: false, error: string, message: string}}
+ */
+function isolatedAutoRefusal() {
+  return fail('isolated_auto_mode', 'A campaign session cannot run in auto mode: auto approves on its own '
+    + 'what polpo would ask you about. Use default or acceptEdits.');
+}
+
+function chosenMode(mode) {
+  if (!CHOOSABLE_PERMISSION_MODES.has(mode)) {
+    return fail('invalid_permission_mode', 'permissionMode must be one of: ' + [...CHOOSABLE_PERMISSION_MODES].join(', ') + '.');
+  }
+  return { ok: true, mode: mode === 'default' ? null : mode };
+}
+
+// How long start() waits for a new agent's connection to polpo.
+const CONNECT_WAIT_MS = 5000;
 
 function staleMs() {
   const n = Number(process.env.POLPO_SESSION_STALE_MS);
@@ -372,6 +557,8 @@ class SessionController {
    * @param {number} [opts.hubPort] - polpo's port, for agents to dial back
    * @param {function} [opts.createAgent] - injectable for tests
    * @param {object} [opts.sessions] - injectable sessions module, for tests
+   * @param {object} [opts.browserGuard] - BrowserGuard, when the gateway
+   *   may open browser sessions
    */
   constructor(opts) {
     this.instanceManager = opts.instanceManager;
@@ -380,11 +567,18 @@ class SessionController {
     this.hubPort = opts.hubPort || null;
     this._createAgent = opts.createAgent || null;
     this._sessions = opts.sessions || null;
+    this.browserGuard = opts.browserGuard || null;
+    // A session that ends takes its browser state and grants with it.
+    if (this.browserGuard && this.instanceManager && typeof this.instanceManager.on === 'function') {
+      this.instanceManager.on('instance:disconnected', (inst) => this.browserGuard.forget(inst.id));
+    }
     // sessionId (or instanceId, for brand-new sessions) -> agent object.
     // Formerly a map private to the dashboard API router.
     this.agents = new Map();
     // instanceId -> { baselineUuid, heldBy }
     this.held = new Map();
+    // transcript path -> the permission mode its last desk prompt recorded
+    this._deskModes = new Map();
     // Instances whose transcript polpo has been asked to watch.
     this._watched = new Set();
   }
@@ -415,6 +609,13 @@ class SessionController {
       try { return sessions.findSessionFile(inst.sessionId) || null; } catch { return null; }
     }
     return null;
+  }
+
+  /** The mode a session polpo only watches was last used with at the desk. */
+  deskPermissionMode(inst) {
+    const p = this.transcriptPathFor(inst);
+    if (!p) return null;
+    return deskPermissionModeIn(p, this._deskModes);
   }
 
   /**
@@ -451,6 +652,38 @@ class SessionController {
   /** Point a running agent at a new permission mode, if it has one. */
   _applyPermissionMode(agent, mode) {
     if (agent && typeof agent.setClaudePermissionMode === 'function') agent.setClaudePermissionMode(mode);
+  }
+
+  /**
+   * Whether a running agent loads the operator's settings files: the new
+   * holder decides, as with the permission mode (a campaign never does).
+   */
+  _applyIsolation(agent, on) {
+    if (agent && typeof agent.setIsolateSettings === 'function') agent.setIsolateSettings(on === true);
+  }
+
+  /**
+   * The mode an isolated session (a campaign's) runs in. Never auto: it
+   * approves on its own most of what polpo would otherwise ask you about,
+   * which is what isolation is there to prevent. A mode the caller chose
+   * is refused; one carried over from the desk falls back to default.
+   * @returns {{ok: true, mode: ?string, dropped: ?string} | {ok: false}}
+   */
+  _isolatedMode(mode, o) {
+    if (o.isolateSettings !== true || mode !== 'auto') return { ok: true, mode, dropped: null };
+    if (o.permissionMode !== undefined) return isolatedAutoRefusal();
+    return { ok: true, mode: null, dropped: 'auto' };
+  }
+
+  /** Tell the conversation that the desk's auto mode was not carried over. */
+  _noteDroppedMode(instanceId, dropped) {
+    if (!dropped) return;
+    this.instanceManager.addMessage(instanceId, {
+      role: 'system',
+      content: 'This session ran in ' + dropped + ' mode at the desk. A campaign does not: it runs in default mode, '
+        + 'so what the agent does comes to you for approval.',
+      source: 'polpo',
+    });
   }
 
   /** Whether the handback check applies: a Claude JSONL transcript. */
@@ -522,6 +755,8 @@ class SessionController {
     const inst = this.instanceManager.get(instanceId);
     if (!inst) return false;
     this.held.delete(instanceId);
+    // Nobody drives it now: no browser grant outlives that.
+    if (this.browserGuard) this.browserGuard.revokeGrants(instanceId);
     const agent = this.agentFor(inst);
     if (agent && typeof agent.releaseProcess === 'function') {
       try { agent.releaseProcess(); } catch {}
@@ -548,6 +783,9 @@ class SessionController {
    * @param {boolean} [opts.requireDelivery] - fail when no agent socket took
    *   it. The dashboard WebSocket path leaves this off, because the mind's
    *   chat has no agent socket and is driven by the message being logged.
+   * @param {Array<object>} [opts.log] - what the conversation records in
+   *   place of `text`: the messages of other agents, each on its own, while
+   *   the agent gets them framed as one prompt.
    * @returns {{ok: true, queued: boolean} | {ok: false, error: string, message: string}}
    */
   sendPrompt(instanceId, text, opts) {
@@ -575,14 +813,59 @@ class SessionController {
     if (!sent && o.requireDelivery) {
       return fail('agent_not_connected', 'The agent for this session is not connected.');
     }
-    this.instanceManager.addMessage(instanceId, {
-      role: 'user',
-      content: text,
-      source: o.source || 'mobile',
-      attachments: o.attachments || [],
-      clientMsgId: typeof o.clientMsgId === 'string' ? o.clientMsgId : undefined,
-    });
+    if (Array.isArray(o.log)) {
+      for (const entry of o.log) this.instanceManager.addMessage(instanceId, entry);
+    } else {
+      this.instanceManager.addMessage(instanceId, {
+        role: 'user',
+        content: text,
+        source: o.source || 'mobile',
+        attachments: o.attachments || [],
+        clientMsgId: typeof o.clientMsgId === 'string' ? o.clientMsgId : undefined,
+      });
+    }
     return { ok: true, queued: inst.status === 'busy' };
+  }
+
+  /**
+   * Change the permission mode of a session polpo drives. The running
+   * Claude process keeps the mode it started with, so it is let go and
+   * the next prompt starts one in the new mode: the change applies from
+   * the next turn. Refused while the agent works or waits for an approval.
+   *
+   * @param {string} instanceId
+   * @param {string} mode - 'auto', 'default', ...; the caller checks it is allowed
+   * @param {object} [opts] - { by: who asked, for the conversation }
+   * @returns {{ok: true, permissionMode: ?string} | {ok: false, error: string, message: string}}
+   */
+  setPermissionMode(instanceId, mode, opts) {
+    const o = opts || {};
+    const inst = this.instanceManager.get(instanceId);
+    if (!inst) return fail('instance_not_found', 'No such session.');
+    if (!this._guarded(inst)) return fail('permission_mode_unsupported', 'Only Claude sessions have a permission mode.');
+    const chosen = chosenMode(mode);
+    if (!chosen.ok) return chosen;
+    if (chosen.mode === 'auto' && this.browserGuard && this.browserGuard.has(instanceId)) {
+      return fail('browser_auto_mode', 'A browser session cannot run in auto mode: polpo guards the browser tools, '
+        + 'and auto would run every other tool without asking.');
+    }
+    if (!this.held.has(instanceId) || inst.canReceivePrompts === false) {
+      return fail('takeover_required', 'polpo is only watching this session. Take it over first, once it is idle.');
+    }
+    if (this._busy(inst)) {
+      return fail('session_busy', 'The agent is still working. Change the mode once it is idle.', { status: inst.status });
+    }
+    const agent = this.agentFor(inst);
+    if (!agent) return fail('agent_not_connected', 'The agent for this session is not connected.');
+    if (chosen.mode === 'auto' && agent.isolateSettings === true) return isolatedAutoRefusal();
+    this._applyPermissionMode(agent, chosen.mode);
+    this.instanceManager.setControl(instanceId, { permissionMode: chosen.mode });
+    this.instanceManager.addMessage(instanceId, {
+      role: 'system',
+      content: 'Permission mode set to ' + mode + (o.by ? ' by ' + o.by : '') + '. It applies from the next prompt.',
+      source: 'polpo',
+    });
+    return { ok: true, permissionMode: chosen.mode };
   }
 
   /**
@@ -598,6 +881,8 @@ class SessionController {
    * @param {string} [opts.serverUrl]
    * @param {boolean} [opts.inheritPermissionMode] - continue in the
    *   permission mode the session was last used with outside polpo
+   * @param {string} [opts.permissionMode] - a mode the caller chose
+   *   instead ('auto', 'default', ...); the caller checks it is allowed
    * @returns {Promise<{ok: true, instanceId: string, retaken?: boolean} | {ok: false, error: string, message: string}>}
    */
   async takeover(instanceId, opts) {
@@ -610,9 +895,18 @@ class SessionController {
         { status: inst.status });
     }
 
-    const mode = this._guarded(inst)
-      ? this._permissionModeFor(this.transcriptPathFor(inst), o.inheritPermissionMode)
-      : null;
+    let mode = null;
+    if (o.permissionMode !== undefined) {
+      if (!this._guarded(inst)) return fail('permission_mode_unsupported', 'Only Claude sessions have a permission mode.');
+      const chosen = chosenMode(o.permissionMode);
+      if (!chosen.ok) return chosen;
+      mode = chosen.mode;
+    } else if (this._guarded(inst)) {
+      mode = this._permissionModeFor(this.transcriptPathFor(inst), o.inheritPermissionMode);
+    }
+    const isolated = this._isolatedMode(mode, o);
+    if (!isolated.ok) return isolated;
+    mode = isolated.mode;
 
     // A session polpo already runs an agent for (taken over earlier and
     // handed back, or open twice): reclaim it rather than spawning another.
@@ -625,8 +919,10 @@ class SessionController {
       }
       // The new holder may not be allowed the mode the last one had.
       this._applyPermissionMode(existing, mode);
+      this._applyIsolation(existing, o.isolateSettings);
       this._hold(existing.instanceId, o.heldBy, mode);
-      return { ok: true, instanceId: existing.instanceId, retaken: true };
+      this._noteDroppedMode(existing.instanceId, isolated.dropped);
+      return { ok: true, instanceId: existing.instanceId, retaken: true, droppedMode: isolated.dropped || undefined };
     }
     if (existing) this._forget(inst.sessionId, existing);
 
@@ -640,6 +936,7 @@ class SessionController {
       serverUrl: this._serverUrl(o.serverUrl),
       token: this._authToken(),
       claudePermissionMode: mode || undefined,
+      isolateSettings: o.isolateSettings === true,
     });
     await agent.start();
     this.track(inst.sessionId, agent);
@@ -656,7 +953,8 @@ class SessionController {
     }
     this.instanceManager.unregister(instanceId);
     this._hold(agent.instanceId, o.heldBy, mode);
-    return { ok: true, instanceId: agent.instanceId };
+    this._noteDroppedMode(agent.instanceId, isolated.dropped);
+    return { ok: true, instanceId: agent.instanceId, droppedMode: isolated.dropped || undefined };
   }
 
   /**
@@ -665,7 +963,7 @@ class SessionController {
    *
    * @param {string} sessionId
    * @param {object} [opts] - { name, cwd, agentType, heldBy, serverUrl,
-   *   inheritPermissionMode }
+   *   inheritPermissionMode, permissionMode }, as for takeover
    */
   async resume(sessionId, opts) {
     const o = opts || {};
@@ -677,7 +975,14 @@ class SessionController {
     }
 
     let mode = null;
-    if (!o.agentType || o.agentType === 'claude') {
+    if (o.permissionMode !== undefined) {
+      if (o.agentType && o.agentType !== 'claude') {
+        return fail('permission_mode_unsupported', 'Only Claude sessions have a permission mode.');
+      }
+      const chosen = chosenMode(o.permissionMode);
+      if (!chosen.ok) return chosen;
+      mode = chosen.mode;
+    } else if (!o.agentType || o.agentType === 'claude') {
       const sessions = this._sessionsModule();
       let p = null;
       if (typeof sessions.findSessionFile === 'function') {
@@ -685,12 +990,17 @@ class SessionController {
       }
       mode = this._permissionModeFor(p, o.inheritPermissionMode);
     }
+    const isolated = this._isolatedMode(mode, o);
+    if (!isolated.ok) return isolated;
+    mode = isolated.mode;
 
     const existing = this.agents.get(sessionId);
     if (existing && this._agentAlive(existing)) {
       this._applyPermissionMode(existing, mode);
+      this._applyIsolation(existing, o.isolateSettings);
       this._hold(existing.instanceId, o.heldBy, mode);
-      return { ok: true, instanceId: existing.instanceId, alreadyRunning: true };
+      this._noteDroppedMode(existing.instanceId, isolated.dropped);
+      return { ok: true, instanceId: existing.instanceId, alreadyRunning: true, droppedMode: isolated.dropped || undefined };
     }
     if (existing) this._forget(sessionId, existing);
 
@@ -717,13 +1027,105 @@ class SessionController {
       serverUrl: this._serverUrl(o.serverUrl),
       token: this._authToken(),
       claudePermissionMode: mode || undefined,
+      isolateSettings: o.isolateSettings === true,
     });
     await agent.start();
     this.track(sessionId, agent);
     // Set the session id right away so the dashboard can dedup.
     this.instanceManager.setSessionInfo(agent.instanceId, resumeId, null);
     this._hold(agent.instanceId, o.heldBy, mode);
+    this._noteDroppedMode(agent.instanceId, isolated.dropped);
+    return { ok: true, instanceId: agent.instanceId, droppedMode: isolated.dropped || undefined };
+  }
+
+  /**
+   * Start a new session polpo drives.
+   *
+   * @param {object} opts - { agentType, cwd, name, model, serverUrl, heldBy,
+   *   permissionMode, browser, isolateSettings }
+   *   `heldBy` marks it as held from the start, as a takeover would.
+   *   `permissionMode` is a mode the caller chose; the caller checks it is
+   *   allowed. `browser` is { sites } (already parsed): the session runs
+   *   with Claude in Chrome under polpo's browser guard. Never 'auto': the
+   *   guard covers the browser tools only, and auto would run every other
+   *   tool without asking. `isolateSettings` starts it without the
+   *   operator's settings files (a campaign's session); takeover() and
+   *   resume() take it too.
+   */
+  async start(opts) {
+    const o = opts || {};
+    const agentType = o.agentType || 'claude';
+    let mode = null;
+    if (o.permissionMode !== undefined) {
+      if (agentType !== 'claude') return fail('permission_mode_unsupported', 'Only Claude sessions have a permission mode.');
+      const chosen = chosenMode(o.permissionMode);
+      if (!chosen.ok) return chosen;
+      mode = chosen.mode;
+    }
+    let browser = null;
+    if (o.browser) {
+      if (!this.browserGuard) return fail('browser_not_enabled', 'This host does not run browser sessions.');
+      if (agentType !== 'claude') return fail('browser_unsupported', 'Only Claude sessions can use the browser.');
+      if (mode === 'auto') {
+        return fail('browser_auto_mode', 'A browser session cannot run in auto mode: polpo guards the browser tools, '
+          + 'and auto would run every other tool without asking. Use default or acceptEdits.');
+      }
+      browser = { sites: o.browser.sites.slice(), cli: null };
+    }
+    if (o.isolateSettings === true && mode === 'auto') return isolatedAutoRefusal();
+    const agent = this._createAgentFn()(agentType, {
+      name: o.name || ('Session (' + path.basename(o.cwd || '') + ')'),
+      cwd: o.cwd,
+      model: o.model || undefined,
+      serverUrl: this._serverUrl(o.serverUrl),
+      token: this._authToken(),
+      claudePermissionMode: mode || undefined,
+      browser: browser || undefined,
+      isolateSettings: o.isolateSettings === true,
+    });
+    await agent.start();
+    this.track(agent.instanceId, agent);
+    // start() returns before the agent's connection to polpo is open; a
+    // prompt sent right away (POST /v1/instances with a prompt) needs it.
+    await this._connected(agent.instanceId, CONNECT_WAIT_MS);
+    if (browser) {
+      // Before the first prompt, which is when the CLI starts: the guard
+      // knows the session, and the CLI gets the tools it refuses outright.
+      this.browserGuard.register(agent.instanceId, browser.sites);
+      browser.cli = require('./browser-guard').browserCliArgs(this.browserGuard.disallowedTools(agent.instanceId));
+    }
+    if (o.heldBy) this._hold(agent.instanceId, o.heldBy, mode);
     return { ok: true, instanceId: agent.instanceId };
+  }
+
+  /**
+   * Pass a session polpo drives to another holder (a campaign that ended
+   * hands its session to the dashboard). Keeps the permission mode.
+   */
+  handOver(instanceId, heldBy) {
+    const inst = this.instanceManager.get(instanceId);
+    if (!inst || !this.held.has(instanceId)) return false;
+    this.held.get(instanceId).heldBy = heldBy;
+    this.instanceManager.setControl(instanceId, { canReceivePrompts: true, heldBy });
+    return true;
+  }
+
+  /**
+   * Wait until polpo sees the agent's connection, up to `ms`. Resolves
+   * either way: a prompt sent too early fails with agent_not_connected.
+   */
+  _connected(instanceId, ms) {
+    const ready = () => {
+      const inst = this.instanceManager.get(instanceId);
+      return !!(inst && inst.agentSocket && inst.agentSocket.readyState === 1);
+    };
+    if (ready()) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const deadline = Date.now() + ms;
+      const timer = setInterval(() => {
+        if (ready()) { clearInterval(timer); resolve(true); } else if (Date.now() > deadline) { clearInterval(timer); resolve(false); }
+      }, 25);
+    });
   }
 
   /** Remember an agent and forget it when its connection closes. */
@@ -751,7 +1153,12 @@ module.exports = {
   SessionController,
   transcriptActivity,
   sessionPermissionMode,
+  lastDeskPermissionMode,
+  deskPermissionModeIn,
+  DESK_MODE_SCAN_BYTES,
+  parseAllowedPermissionModes,
   INHERITABLE_PERMISSION_MODES,
+  CHOOSABLE_PERMISSION_MODES,
   DEFAULT_STALE_MS,
   POLPO_WRITERS,
   readTranscriptTail,

@@ -41,6 +41,10 @@ function createMockIM() {
     inst.conversation.push({ ...message, timestamp: Date.now() });
     em.emit('instance:message', { id, message });
   };
+  em.setTitle = function (id, title) {
+    const inst = instances.get(id);
+    if (inst) inst.title = title;
+  };
   em.setAutoApprove = function (id, value) {
     const inst = instances.get(id);
     if (inst) inst.autoApprove = !!value;
@@ -184,6 +188,16 @@ describe('GatewayTaskManager: validation', () => {
       () => tm.createTask({ agentType: 'claude', cwd: '/tmp', prompt: 'x', model: 'with\x00null' }),
       /invalid_model/
     );
+  });
+
+  it('rejects a title that is not a short single line', async () => {
+    for (const title of [42, '', '   ', 'x'.repeat(121), 'two\nlines', 'with\x00null']) {
+      await assert.rejects(
+        () => tm.createTask({ agentType: 'claude', cwd: '/tmp', prompt: 'x', title }),
+        /invalid_title/,
+        JSON.stringify(title)
+      );
+    }
   });
 
   it('clamps oversized timeout to the configured max', async () => {
@@ -338,6 +352,18 @@ describe('GatewayTaskManager: lifecycle', () => {
     assert.equal(snap.model, 'ollama/qwen2.5');
   });
 
+  it('shows a title on the task\'s instance and in its snapshot', async () => {
+    const { taskId } = await tm.createTask({
+      agentType: 'claude', cwd: '/tmp', prompt: 'CONTEXT: shared preamble\nYOUR TASK: sweep', title: '  Catalogue sweep ',
+    });
+    const snap = tm.getTask(taskId);
+    assert.equal(snap.title, 'Catalogue sweep');
+    assert.equal(im.get(snap.agentInstanceId).title, 'Catalogue sweep');
+    const plain = tm.getTask((await tm.createTask({ agentType: 'claude', cwd: '/tmp', prompt: 'x' })).taskId);
+    assert.equal(plain.title, null);
+    assert.equal(im.get(plain.agentInstanceId).title, undefined);
+  });
+
   it('snapshot.model is null when the caller did not specify one', async () => {
     const { taskId } = await tm.createTask({
       agentType: 'claude', cwd: '/tmp', prompt: 'x',
@@ -404,6 +430,33 @@ describe('GatewayTaskManager: lifecycle', () => {
     assert.equal(events[1].data.text, 'chunk 2');
     assert.equal(events[2].type, 'done');
     assert.ok(events[2].data.output.includes('chunk 1'));
+  });
+
+  it('stays running while the agent waits on background work, then completes', async () => {
+    const { taskId } = await tm.createTask({ agentType: 'claude', cwd: '/tmp', prompt: 'x' });
+    const events = [];
+    tm.subscribe(taskId, (e) => events.push(e));
+    const aid = tm.getTask(taskId).agentInstanceId;
+
+    im.updateStatus(aid, 'busy');
+    im.addMessage(aid, { role: 'assistant', content: 'launched' });
+    im.emit('instance:status', { id: aid, status: 'idle', backgroundTasks: 2 });
+    let snap = tm.getTask(taskId);
+    assert.equal(snap.status, 'running');
+    assert.equal(snap.backgroundTasks, 2);
+
+    im.updateStatus(aid, 'busy');
+    assert.equal(tm.getTask(taskId).backgroundTasks, 0);
+    im.addMessage(aid, { role: 'assistant', content: 'found it' });
+    im.updateStatus(aid, 'idle');
+
+    snap = tm.getTask(taskId);
+    assert.equal(snap.status, 'completed');
+    assert.equal(snap.output, 'launched\nfound it');
+    assert.deepEqual(events.map((e) => e.type), ['chunk', 'background', 'background', 'chunk', 'done']);
+    assert.deepEqual(events[1].data, { tasks: 2 });
+    assert.deepEqual(events[2].data, { tasks: 0 });
+    assert.ok(events[4].data.output.includes('found it'));
   });
 
   it('fails closed with approval_required on approval requests', async () => {

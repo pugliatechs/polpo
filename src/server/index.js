@@ -4,7 +4,13 @@ const path = require('path');
 const InstanceManager = require('./instances');
 const { createApiRouter } = require('./api');
 const { setupWebSocket } = require('./websocket');
-const { SessionController } = require('./session-control');
+const { SessionController, parseAllowedPermissionModes } = require('./session-control');
+const { PendingApprovals } = require('./approvals');
+const { BrowserGuard, loadSiteConfig, defaultSiteFile, parseGrantMaxMinutes } = require('./browser-guard');
+const { parseMaxBytes: parseScreenshotMaxBytes } = require('./browser-screenshot');
+const { CampaignManager } = require('../campaign');
+const { parseAgentMay } = require('../campaign/decisions');
+const { defaultBudgets } = require('../campaign/definition');
 const {
   AuthState,
   generateToken,
@@ -301,11 +307,110 @@ function createServer(options = {}) {
   // One session controller for every entry point (dashboard API, the
   // dashboard WebSocket, the gateway), so a takeover made from the phone
   // is respected by a prompt sent through the gateway and vice versa.
+  // Browser sessions (docs/gateway.md): a gateway caller may open a
+  // session that drives Claude in Chrome, under polpo's browser guard. It
+  // needs session control and relayed approvals: every commit outside a
+  // grant is put to you. A bad setting stops polpo rather than loosening
+  // the guard.
+  let browserGuard = null;
+  let screenshotMaxBytes;
+  if (process.env.POLPO_GATEWAY_BROWSER === '1') {
+    if (process.env.POLPO_GATEWAY_SESSION_CONTROL === '1' && process.env.POLPO_GATEWAY_APPROVALS === '1') {
+      const siteFile = process.env.POLPO_BROWSER_SITES_FILE || defaultSiteFile();
+      // Checked now, so a broken file stops polpo at startup.
+      loadSiteConfig(siteFile);
+      screenshotMaxBytes = parseScreenshotMaxBytes(process.env.POLPO_BROWSER_SCREENSHOT_MAX_BYTES);
+      browserGuard = new BrowserGuard({
+        grantMaxMinutes: parseGrantMaxMinutes(process.env.POLPO_BROWSER_GRANT_MAX_MINUTES),
+        // Read again for each new session, so an edit applies without a
+        // restart. A file broken since then gives the strictest settings.
+        loadConfig: () => {
+          try {
+            return loadSiteConfig(siteFile);
+          } catch (err) {
+            log.error('Browser site file ignored, every site is "plan": ' + err.message);
+            return { levels: new Map(), allowTools: new Set() };
+          }
+        },
+      });
+    } else {
+      log.warn('POLPO_GATEWAY_BROWSER=1 needs POLPO_GATEWAY_SESSION_CONTROL=1 and POLPO_GATEWAY_APPROVALS=1; browser sessions are off.');
+    }
+  }
+
   const sessionController = new SessionController({
-    instanceManager, outboxManager, getAuthState, hubPort: port,
+    instanceManager, outboxManager, getAuthState, hubPort: port, browserGuard,
   });
 
-  app.use('/api', createApiRouter(instanceManager, getAuthState, pushManager, outboxManager, () => tunnelInfo, sessionController));
+  // Approvals the agents wait on, shared by the dashboard and campaigns.
+  const approvals = new PendingApprovals(instanceManager);
+
+  // Campaigns (docs/campaigns.md). What a PA may decide on its own is the
+  // host's choice, and some decisions are never its: a setting that lists
+  // one stops polpo from starting rather than being quietly narrowed.
+  const agentMay = parseAgentMay(process.env.POLPO_CAMPAIGN_AGENT_MAY);
+  // The same for the permission modes a gateway caller may choose: never
+  // bypass, and a typo stops polpo rather than allowing something else.
+  const gatewayPermissionModes = parseAllowedPermissionModes(process.env.POLPO_GATEWAY_ALLOWED_PERMISSION_MODES);
+  const gatewayApprovals = process.env.POLPO_GATEWAY_APPROVALS === '1';
+  // Budgets for a campaign file without its own; a bad value stops polpo.
+  const campaignBudgets = defaultBudgets(process.env);
+  const campaigns = new CampaignManager({
+    instanceManager, sessionController, approvals, agentMay,
+    gatewayInheritPermissionMode: process.env.POLPO_GATEWAY_INHERIT_PERMISSION_MODE === '1',
+    defaultBudgets: campaignBudgets,
+  });
+  const loadedCampaigns = campaigns.load();
+  if (loadedCampaigns) log.info(`Loaded ${loadedCampaigns} campaign(s); running ones come back paused.`);
+  if (agentMay.size) log.warn(`A PA may decide these campaign decisions on its own: ${[...agentMay].join(', ')}`);
+
+  // Messages from other agents into live sessions (docs/gateway.md,
+  // "Messages"): held for you until you let them through. A bad setting
+  // stops polpo rather than holding or letting through something else.
+  let sessionMessages = null;
+  if (process.env.POLPO_GATEWAY_MESSAGES === '1') {
+    if (options.gateway) {
+      const { SessionMessages, parseAutoDeliverSenders, parseTtlMinutes, ANY_SENDER } = require('./session-messages');
+      const autoDeliverSenders = parseAutoDeliverSenders(process.env.POLPO_GATEWAY_MESSAGE_SENDERS);
+      const desk = process.env.POLPO_GATEWAY_MESSAGES_DESK === '1';
+      sessionMessages = new SessionMessages({
+        instanceManager,
+        sessionController,
+        browserGuard,
+        autoDeliverSenders,
+        desk,
+        ttlMinutes: parseTtlMinutes(process.env.POLPO_GATEWAY_MESSAGE_TTL_MINUTES),
+      });
+      if (autoDeliverSenders.has(ANY_SENDER)) {
+        log.warn('Gateway callers may send messages to live sessions, and every message reaches the agent without your review '
+          + '(POLPO_GATEWAY_MESSAGE_SENDERS=*): anyone with the gateway key can put text into these sessions.');
+      } else {
+        log.warn('Gateway callers may send messages to live sessions; each waits for you at the dashboard (POLPO_GATEWAY_MESSAGES=1).');
+        if (autoDeliverSenders.size) {
+          log.warn(`Messages that name these senders reach the agent without your review: ${[...autoDeliverSenders].join(', ')}. `
+            + 'The name is a claim: anyone with the gateway key can give it.');
+        }
+      }
+      if (desk) {
+        log.warn('Messages also reach Claude sessions open in VSCode or a terminal, through their inbox hook (POLPO_GATEWAY_MESSAGES_DESK=1). '
+          + 'Those sessions run with your settings files\' allow rules and their own permission mode.');
+      }
+    } else {
+      log.warn('POLPO_GATEWAY_MESSAGES=1 needs the gateway (--gateway); ignored.');
+    }
+  } else if (process.env.POLPO_GATEWAY_MESSAGES_DESK === '1') {
+    log.warn('POLPO_GATEWAY_MESSAGES_DESK=1 needs POLPO_GATEWAY_MESSAGES=1; ignored.');
+  }
+
+  app.use('/api', createApiRouter(instanceManager, getAuthState, pushManager, outboxManager, () => tunnelInfo, sessionController,
+    {
+      approvals,
+      campaigns,
+      sessionMessages,
+      gatewayApprovals: gatewayApprovals && process.env.POLPO_GATEWAY_SESSION_CONTROL === '1',
+      browserGuard,
+      screenshotMaxBytes,
+    }));
 
   // Alien Mind handle — declared up here so the gateway router (mounted
   // below) can wire /v1/goals to its coordinator. The mind itself is
@@ -395,7 +500,30 @@ function createServer(options = {}) {
       // A session the gateway drives keeps its desk permission mode only
       // when asked to; otherwise every approval goes to the dashboard.
       inheritPermissionMode: process.env.POLPO_GATEWAY_INHERIT_PERMISSION_MODE === '1',
+      // Reading campaigns needs the key; acting on them is opt-in.
+      campaigns,
+      campaignControl: process.env.POLPO_GATEWAY_CAMPAIGN_CONTROL === '1',
+      // Choosing a mode and answering approvals are opt-in too: with them
+      // the agent driving a session stands in for you at the dashboard.
+      allowedPermissionModes: gatewayPermissionModes,
+      approvals,
+      approvalControl: gatewayApprovals,
+      browserGuard,
+      messages: sessionMessages,
     }));
+    if (process.env.POLPO_GATEWAY_SESSION_CONTROL === '1') {
+      if (gatewayPermissionModes.size) {
+        log.warn(`Gateway callers may run the sessions they drive in these permission modes: ${[...gatewayPermissionModes].join(', ')}`);
+      }
+      if (gatewayApprovals) {
+        log.warn('Gateway callers may answer the approvals of the sessions they drive, relaying your words (POLPO_GATEWAY_APPROVALS=1).');
+      }
+      if (browserGuard) {
+        log.warn('Gateway callers may open browser sessions in your Chrome, on the sites they name; commits outside a grant are put to you (POLPO_GATEWAY_BROWSER=1).');
+      }
+    } else if (gatewayPermissionModes.size || gatewayApprovals) {
+      log.warn('POLPO_GATEWAY_ALLOWED_PERMISSION_MODES and POLPO_GATEWAY_APPROVALS need POLPO_GATEWAY_SESSION_CONTROL=1; ignored.');
+    }
     gatewayState = { keyInfo, taskManager, uploadStore, artifactStore };
   }
 
@@ -409,7 +537,33 @@ function createServer(options = {}) {
   const wss = setupWebSocket(server, instanceManager, getAuthState, pushManager, outboxManager, sessionController, {
     hostGuard,
     extraServers: loopbackServer ? [loopbackServer] : [],
+    browserGuard,
+    keepDeskSession: sessionMessages && sessionMessages.desk ? (id) => sessionMessages.hookAlive(id) : null,
   });
+  if (sessionMessages && sessionMessages.desk) sessionMessages.discover = (id) => wss.adoptClaudeSession(id);
+
+  // Campaign changes reach the dashboard live; a new decision also goes
+  // to the phone as a push notification.
+  campaigns.on('campaign', (campaign) => wss.broadcastToDashboards({ type: 'campaign:update', campaign }));
+  campaigns.on('decision', (decision) => {
+    wss.broadcastToDashboards({ type: 'campaign:decision', decision });
+    const first = String(decision.text || '').split('\n')[0];
+    pushManager.sendToAll('Campaign ' + decision.campaignId + ': ' + decision.kind, first.slice(0, 180),
+      'campaign-' + decision.decisionId).catch(() => {});
+  });
+  campaigns.on('decision_closed', (decision) => wss.broadcastToDashboards({ type: 'campaign:decision_closed', decision }));
+  campaigns.on('gate', (e) => wss.broadcastToDashboards({ type: 'campaign:gate', campaignId: e.campaignId, run: e.run }));
+
+  // A message waiting for you reaches the dashboard live and the phone
+  // as a push notification; its later states update the dashboard.
+  if (sessionMessages) {
+    sessionMessages.on('held', (m) => {
+      wss.broadcastToDashboards({ type: 'session_message:held', message: m });
+      pushManager.sendToAll('Message from ' + m.from, String(m.text).split('\n')[0].slice(0, 180),
+        'message-' + m.messageId).catch(() => {});
+    });
+    sessionMessages.on('update', (m) => wss.broadcastToDashboards({ type: 'session_message:update', message: m }));
+  }
 
   // Alien Mind meta-agent (opt-in: POLPO_MIND=1). When --gateway is on
   // it was already created above. This block is the dashboard-only path.
@@ -463,11 +617,14 @@ function createServer(options = {}) {
     },
     stop() {
       if (mind) { try { mind.destroy(); } catch {} }
+      try { campaigns.destroy(); } catch {}
+      try { approvals.destroy(); } catch {}
       if (gatewayState) {
         try { gatewayState.taskManager.destroy(); } catch {}
         if (gatewayState.uploadStore) try { gatewayState.uploadStore.destroy(); } catch {}
       }
       return new Promise((resolve) => {
+        if (sessionMessages) sessionMessages.stop();
         if (wss.scanner) wss.scanner.stop();
         if (wss.codexScanner) wss.codexScanner.stop();
         if (wss.geminiScanner) wss.geminiScanner.stop();
@@ -560,6 +717,7 @@ function createServer(options = {}) {
       return gatewayState;
     },
     instanceManager,
+    campaigns,
     server,
   };
 }

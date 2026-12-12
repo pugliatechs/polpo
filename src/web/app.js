@@ -199,6 +199,7 @@
   const $detailStatus = document.getElementById('detail-status');
   const $detailProject = document.getElementById('detail-project');
   const $detailType = document.getElementById('detail-type');
+  const $detailSession = document.getElementById('detail-session');
   const $approvalBanner = document.getElementById('approval-banner');
   const $approvalDescription = document.getElementById('approval-description');
   const $approvalCommand = document.getElementById('approval-command');
@@ -656,6 +657,8 @@
   function handleMessage(msg) {
     switch (msg.type) {
       case 'snapshot':
+        loadCampaigns();
+        loadHeldMessages();
         instances.clear();
         msg.instances.forEach(function (inst) {
           inst.conversation = inst.conversation || [];
@@ -818,10 +821,40 @@
         if (activeInstanceId === msg.id) renderDetail();
         break;
 
+      case 'session_message:held':
+        if (msg.message && msg.message.messageId) {
+          heldMessages.set(msg.message.messageId, msg.message);
+          renderHeldMessages();
+        }
+        break;
+
+      case 'session_message:update':
+        // Accepted, turned down, delivered or expired: no longer yours to answer.
+        if (msg.message && msg.message.status !== 'held' && heldMessages.delete(msg.message.messageId)) {
+          renderHeldMessages();
+        }
+        // A delivered one: fetch its marker, so its prompt reads as the sender's.
+        if (msg.message && msg.message.status === 'delivered') loadHeldMessages();
+        break;
+
+      case 'campaign:update':
+        if (msg.campaign && msg.campaign.campaignId) {
+          campaigns.set(msg.campaign.campaignId, msg.campaign);
+          renderCampaigns();
+          if (activeInstanceId) renderCampaignBanner(instances.get(activeInstanceId));
+        }
+        break;
+
       case 'instance:autoApprove':
         if (instances.has(msg.id)) {
           instances.get(msg.id).autoApprove = msg.autoApprove;
         }
+        if (activeInstanceId === msg.id) renderDetail();
+        break;
+
+      case 'instance:title':
+        if (instances.has(msg.id)) instances.get(msg.id).title = msg.title || null;
+        renderList();
         if (activeInstanceId === msg.id) renderDetail();
         break;
 
@@ -867,6 +900,7 @@
           instances.get(msg.id).transcriptPath = msg.transcriptPath;
         }
         renderList();
+        if (activeInstanceId === msg.id) renderDetail();
         break;
 
       case 'tunnel:changed':
@@ -974,6 +1008,16 @@
     return src.slice('gateway:'.length) || 'unknown';
   }
 
+  /**
+   * The start of the session id, so sessions whose prompts open the same
+   * way (gateway tasks sharing a preamble) can be told apart.
+   */
+  function sessionChip(inst) {
+    if (typeof inst.sessionId !== 'string' || !inst.sessionId) return '';
+    return '<span class="session-chip" title="Session ' + escapeAttr(inst.sessionId) + '">' +
+      escapeHtml(inst.sessionId.slice(0, 8)) + '</span>';
+  }
+
   function renderInstanceCard(inst) {
     var badgeClass = 'badge badge-' + inst.status;
     var cardClass = 'instance-card ' + inst.status;
@@ -985,12 +1029,10 @@
         escapeHtml(inst.pendingApproval.description || 'Action requires approval') +
         '</div>';
     }
-    // Use first prompt as title, fall back to instance name, show spinner only if neither
-    var title = inst._firstPrompt
-      ? truncate(inst._firstPrompt, 60)
-      : inst.name
-        ? truncate(inst.name, 60)
-        : null;
+    // The title its creator gave it (a gateway task's), else the first
+    // prompt, else the instance name; a spinner only if none.
+    var titleText = inst.title || inst._firstPrompt || inst.name || '';
+    var title = titleText ? truncate(titleText, 60) : null;
     // Only ever used inside attributes, so it needs the attribute
     // escaper; escapeHtml leaves quotes intact.
     var safeId = escapeAttr(inst.id);
@@ -1016,6 +1058,7 @@
             ? '<span class="client-badge" title="Submitted by ' + escapeAttr(gatewayClient) + ' via the gateway">' +
                 escapeHtml(gatewayClient) + '</span>'
             : '') +
+          sessionChip(inst) +
         '</div>' +
         approvalHtml +
       '</div>'
@@ -1372,7 +1415,7 @@
     var inst = instances.get(activeInstanceId);
     if (!inst) return;
 
-    var detailTitle = inst._firstPrompt || inst.name || '';
+    var detailTitle = inst.title || inst._firstPrompt || inst.name || '';
     if (detailTitle) {
       $detailName.textContent = truncate(detailTitle, 80);
       $detailName.classList.remove('detail-name-loading');
@@ -1387,6 +1430,7 @@
       $detailStatus.textContent = inst.status;
     }
     $detailProject.textContent = '📁 ' + (inst.project || '');
+    $detailSession.innerHTML = sessionChip(inst);
     var detailAgentType = VALID_AGENT_TYPES.indexOf(inst.agentType) !== -1 ? inst.agentType : 'claude';
     $detailType.innerHTML = '<span class="agent-badge agent-' + detailAgentType + '">' + agentLabel(detailAgentType) + '</span>';
     renderModelPill(inst, detailAgentType);
@@ -1402,6 +1446,7 @@
 
     // Template bar
     renderTemplateBar();
+    renderCampaignBanner(inst);
 
     // Takeover vs prompt input
     var canPrompt = inst.canReceivePrompts !== false;
@@ -1586,7 +1631,9 @@
   function formatMessage(m) {
     var contentType = m.contentType || 'text';
     var time = m.timestamp ? formatTime(m.timestamp) : '';
-    var timeHtml = time ? '<div class="msg-time">' + time + '</div>' : '';
+    var timeHtml = time
+      ? '<div class="msg-time" title="' + escapeAttr(new Date(m.timestamp).toLocaleString()) + '">' + escapeHtml(time) + '</div>'
+      : '';
 
     // Unified tool block (tool_use + tool_result merged)
     if (contentType === 'tool_block') {
@@ -1655,6 +1702,20 @@
     // Default: text message
     var cls = 'msg msg-' + (m.role || 'system');
     if (m.source === 'mobile') cls += ' from-mobile';
+    // A message another agent sent, delivered after you let it through:
+    // it says whose it is, so it never reads as yours. Live, polpo logs it
+    // with its sender; read back from the transcript, it is the prompt
+    // polpo framed, recognised by relayedSenders().
+    var senderHtml = '';
+    var senders = null;
+    if (m.role === 'user' && m.source === 'message') senders = [{ from: m.from, for: m.for }];
+    else if (m.role === 'user' && !m.source) senders = relayedSenders(m.content, deliveredFrames);
+    if (senders && senders.length) {
+      cls += ' from-agent';
+      senderHtml = '<div class="msg-sender">' + senders.map(function (s) {
+        return 'From ' + escapeHtml(String(s.from || 'another agent')) + (s.for ? ' for ' + escapeHtml(String(s.for)) : '');
+      }).join('<br>') + '</div>';
+    }
     // Optimistic-render flags. The DOM exposes data-client-msg-id so
     // the confirmation handler can find the bubble for in-place state
     // updates without re-rendering the whole conversation.
@@ -1725,6 +1786,7 @@
 
     return (
       '<div class="' + cls + '"' + cmsgAttr + '>' +
+        senderHtml +
         attachHtml +
         rendered +
         outboxHtml +
@@ -1732,6 +1794,36 @@
         timeHtml +
       '</div>'
     );
+  }
+
+  /**
+   * The senders of a prompt polpo framed from other agents' messages
+   * (src/server/session-messages.js), or null when it is not one. Text
+   * can look like a frame (a prompt you or a gateway caller typed), so
+   * each block's marker must be one polpo delivered (`delivered`: marker
+   * -> { from, for } from the server), and the sender shown is polpo's
+   * record of it, not the header's. Only the header that opens each block
+   * is read, and each block is skipped up to its own end marker.
+   */
+  function relayedSenders(content, delivered) {
+    if (!delivered || typeof delivered.get !== 'function') return null;
+    if (typeof content !== 'string' || content.indexOf('polpo relays ') !== 0) return null;
+    var head = /<<polpo-message ([0-9a-f]{16}) from="([a-z]+:[a-z0-9._-]+@[a-z0-9.-]+)"(?: for="([a-z]+:[a-z0-9._-]+@[a-z0-9.-]+)")? via="[^"\n]*"[^\n]*>>\n/g;
+    var out = [];
+    var pos = 0;
+    var m;
+    head.lastIndex = 0;
+    while ((m = head.exec(content)) !== null) {
+      if (m.index < pos) continue;
+      var end = content.indexOf('\n<<end polpo-message ' + m[1] + '>>', head.lastIndex);
+      if (end < 0) break;
+      var known = delivered.get(m[1]);
+      if (!known) return null;
+      out.push({ from: known.from, for: known.for || null });
+      pos = end;
+      head.lastIndex = end;
+    }
+    return out.length ? out : null;
   }
 
   function humanFileSize(bytes) {
@@ -2113,6 +2205,11 @@
   function sendPrompt() {
     var text = $promptInput.value.trim();
     if ((!text && pendingAttachments.length === 0) || !activeInstanceId) return;
+    if (pendingAttachments.length === 0 && handleCampaignCommand(text)) {
+      $promptInput.value = '';
+      $promptInput.style.height = 'auto';
+      return;
+    }
 
     var attachments = pendingAttachments.map(function (a) {
       return { id: a.id, path: a.path, filename: a.filename, mediaType: a.mediaType };
@@ -3292,6 +3389,303 @@
    * escaped, because they are not special in text content. That makes
    * this unsafe for attribute values: use escapeAttr there.
    */
+  // ---- Messages from other agents (docs/gateway.md, "Messages") ----
+  //
+  // An agent outside polpo (a PA on Telegram) sent a message to one of
+  // your sessions. Its agent sees it only if you let it through here.
+
+  var heldMessages = new Map();
+  // Marker -> { from, for } of each block polpo delivered (relayedSenders).
+  var deliveredFrames = new Map();
+  var $messageSection = document.getElementById('message-section');
+  var $messageList = document.getElementById('message-list');
+
+  function loadHeldMessages() {
+    authFetch('/api/messages').then(function (r) { return r.json(); }).then(function (data) {
+      heldMessages.clear();
+      (data.messages || []).forEach(function (m) { heldMessages.set(m.messageId, m); });
+      deliveredFrames.clear();
+      (data.delivered || []).forEach(function (f) { deliveredFrames.set(f.marker, { from: f.from, for: f.for }); });
+      renderHeldMessages();
+      if (activeInstanceId) renderDetail();
+    }).catch(function () {});
+  }
+
+  function heldMessageHtml(m) {
+    var inst = instances.get(m.instanceId);
+    var session = inst ? (inst.title || inst.name || inst._firstPrompt || m.instanceId) : m.instanceId;
+    var button = function (answer, label, cls) {
+      return '<button class="btn ' + cls + '" data-message-id="' + escapeAttr(m.messageId) +
+        '" data-answer="' + answer + '">' + label + '</button>';
+    };
+    return '<div class="campaign-card"><div class="campaign-head"><strong>' + escapeHtml(m.from) + '</strong>' +
+      (m.for ? '<span class="campaign-status">for ' + escapeHtml(m.for) + '</span>' : '') + '</div>' +
+      '<div class="campaign-line">To <strong>' + escapeHtml(String(session).slice(0, 80)) + '</strong>, via gateway:' +
+      escapeHtml(m.client) + '. The sender\'s name is a claim polpo has not verified.</div>' +
+      '<div class="campaign-decision"><pre>' + escapeHtml(m.text) + '</pre><div class="campaign-actions">' +
+      button('accept', 'Let it through', 'btn-approve') + button('reject', 'Turn it down', 'btn-reject') +
+      '</div></div></div>';
+  }
+
+  function renderHeldMessages() {
+    if (!heldMessages.size) {
+      $messageSection.classList.add('hidden');
+      $messageList.innerHTML = '';
+      return;
+    }
+    $messageSection.classList.remove('hidden');
+    $messageList.innerHTML = Array.from(heldMessages.values()).map(heldMessageHtml).join('');
+  }
+
+  $messageList.addEventListener('click', function (e) {
+    var el = e.target.closest('[data-message-id]');
+    if (!el) return;
+    var id = el.getAttribute('data-message-id');
+    authFetch('/api/messages/' + encodeURIComponent(id), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ answer: el.getAttribute('data-answer') }),
+    }).then(function (r) {
+      return r.json().then(function (data) {
+        if (!r.ok) throw new Error(data.message || data.error || ('HTTP ' + r.status));
+        heldMessages.delete(id);
+        renderHeldMessages();
+      });
+    }).catch(function (err) { alert('Message: ' + err.message); loadHeldMessages(); });
+  });
+
+  // ---- Campaigns (docs/campaigns.md) ----
+  //
+  // A campaign holds one session and waits on your decisions: approving
+  // its campaign file, approvals its agent asks for. The same decisions
+  // reach the gateway; the first answer anywhere closes them.
+
+  var campaigns = new Map();
+  var $campaignSection = document.getElementById('campaign-section');
+  var $campaignList = document.getElementById('campaign-list');
+  var $campaignBanner = document.getElementById('campaign-banner');
+  var CAMPAIGN_STATUS_LABELS = {
+    awaiting_definition: 'waiting for approval',
+    active: 'active',
+    paused: 'paused',
+    paused_desk: 'handed back',
+    stopped: 'stopped',
+    completed: 'completed',
+  };
+
+  var CAMPAIGN_DECISION_TITLES = {
+    definition: 'Approve the campaign file',
+    verdict: 'Milestone verdict',
+    budget: 'Budget reached',
+  };
+
+  /** A campaign that has ended: stopped, or every milestone accepted. */
+  function campaignEnded(c) {
+    return c.status === 'stopped' || c.status === 'completed';
+  }
+
+  function loadCampaigns() {
+    authFetch('/api/campaigns').then(function (r) { return r.json(); }).then(function (data) {
+      campaigns.clear();
+      (data.campaigns || []).forEach(function (c) { campaigns.set(c.campaignId, c); });
+      renderCampaigns();
+      if (activeInstanceId) renderCampaignBanner(instances.get(activeInstanceId));
+    }).catch(function () {});
+  }
+
+  /** The running campaign bound to a session card, or null. */
+  function campaignForInstance(inst) {
+    if (!inst) return null;
+    var found = null;
+    campaigns.forEach(function (c) {
+      if (found || campaignEnded(c)) return;
+      if (c.instanceId === inst.id || (c.sessionId && c.sessionId === inst.sessionId)) found = c;
+    });
+    return found;
+  }
+
+  function campaignGateLine(c) {
+    if (c.gateRunning) return 'Gate of ' + escapeHtml(c.gateRunning.milestone) + ' running...';
+    var active = (c.milestones || []).filter(function (m) { return m.active; })[0];
+    if (!active) return '';
+    var line = 'Milestone <strong>' + escapeHtml(active.id) + '</strong>: ' + escapeHtml(active.goal);
+    if (active.lastRun) {
+      line += '<br>Last gate: <span class="' + (active.lastRun.passed ? 'campaign-gate-pass">passed' : 'campaign-gate-fail">failed (exit ' + escapeHtml(String(active.lastRun.exit)) + ')') + '</span>';
+    } else {
+      line += '<br>Gate not run yet: <code>' + escapeHtml(active.gate) + '</code>';
+    }
+    return line;
+  }
+
+  function campaignDecisionHtml(c, d) {
+    var buttons = d.options.map(function (opt) {
+      var cls = (opt === 'approve' || opt === 'allow' || opt === 'answer' || opt === 'accept' || opt === 'continue')
+        ? 'btn-approve' : 'btn-reject';
+      return '<button class="btn ' + cls + '" data-campaign-id="' + escapeAttr(c.campaignId) +
+        '" data-decision-id="' + escapeAttr(d.decisionId) + '" data-answer="' + escapeAttr(opt) + '">' +
+        escapeHtml(opt.charAt(0).toUpperCase() + opt.slice(1)) + '</button>';
+    }).join('');
+    return '<div class="campaign-decision"><strong>' + escapeHtml(CAMPAIGN_DECISION_TITLES[d.kind] || 'Approval') +
+      '</strong><pre>' + escapeHtml(d.text) + '</pre><div class="campaign-actions">' + buttons + '</div></div>';
+  }
+
+  function campaignControlsHtml(c) {
+    var b = function (action, label, cls) {
+      return '<button class="btn btn-small ' + (cls || '') + '" data-campaign-id="' + escapeAttr(c.campaignId) +
+        '" data-campaign-action="' + action + '">' + label + '</button>';
+    };
+    var out = [];
+    if (c.definitionHash && c.status !== 'awaiting_definition') out.push(b('gate', 'Run gate'));
+    if (c.status === 'active') out.push(b('pause', 'Pause'));
+    if (c.status === 'paused' || c.status === 'paused_desk') out.push(b('resume', 'Resume'));
+    out.push(b('stop', 'Stop', 'btn-danger'));
+    return '<div class="campaign-actions">' + out.join('') + '</div>';
+  }
+
+  function campaignCardHtml(c, withDecisions) {
+    var html = '<div class="campaign-head"><strong>' + escapeHtml(c.campaignId) + '</strong>' +
+      '<span class="campaign-status campaign-' + escapeAttr(c.status) + '">' + escapeHtml(CAMPAIGN_STATUS_LABELS[c.status] || c.status) + '</span></div>';
+    if (c.statusReason) html += '<div class="campaign-line">' + escapeHtml(c.statusReason) + '</div>';
+    var gate = campaignGateLine(c);
+    if (gate) html += '<div class="campaign-line">' + gate + '</div>';
+    if (withDecisions) {
+      (c.pendingDecisions || []).forEach(function (d) { html += campaignDecisionHtml(c, d); });
+    }
+    if (!campaignEnded(c)) html += campaignControlsHtml(c);
+    return html;
+  }
+
+  function renderCampaigns() {
+    var live = Array.from(campaigns.values()).filter(function (c) { return !campaignEnded(c); });
+    if (!live.length) {
+      $campaignSection.classList.add('hidden');
+      $campaignList.innerHTML = '';
+      return;
+    }
+    $campaignSection.classList.remove('hidden');
+    $campaignList.innerHTML = live.map(function (c) {
+      return '<div class="campaign-card">' + campaignCardHtml(c, true) + '</div>';
+    }).join('');
+  }
+
+  function renderCampaignBanner(inst) {
+    var c = campaignForInstance(inst);
+    if (!c) {
+      $campaignBanner.classList.add('hidden');
+      $campaignBanner.innerHTML = '';
+      return;
+    }
+    $campaignBanner.classList.remove('hidden');
+    // Approvals already have their banner below; show the others here.
+    var html = campaignCardHtml(c, false);
+    (c.pendingDecisions || []).forEach(function (d) {
+      if (d.kind !== 'approval') html += campaignDecisionHtml(c, d);
+    });
+    $campaignBanner.innerHTML = html;
+  }
+
+  function campaignNotice(text) {
+    var inst = instances.get(activeInstanceId);
+    var msg = { role: 'system', content: text, source: 'polpo', timestamp: Date.now() };
+    if (inst) {
+      if (!inst.conversation) inst.conversation = [];
+      inst.conversation.push(msg);
+    }
+    appendMessage(msg);
+  }
+
+  function campaignRequest(url, body) {
+    return authFetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    }).then(function (r) {
+      return r.json().then(function (data) {
+        if (!r.ok) throw new Error(data.message || data.error || ('HTTP ' + r.status));
+        if (data.campaign && data.campaign.campaignId) campaigns.set(data.campaign.campaignId, data.campaign);
+        renderCampaigns();
+        if (activeInstanceId) renderCampaignBanner(instances.get(activeInstanceId));
+        return data;
+      });
+    });
+  }
+
+  function answerCampaignDecision(campaignId, decisionId, answer) {
+    var c = campaigns.get(campaignId);
+    var d = c && (c.pendingDecisions || []).filter(function (x) { return x.decisionId === decisionId; })[0];
+    if (!d) return;
+    var body = { answer: answer };
+    if (d.needsText && d.needsText[answer]) {
+      var text = window.prompt(d.needsText[answer].charAt(0).toUpperCase() + d.needsText[answer].slice(1) + ':');
+      if (!text || !text.trim()) return;
+      body.text = text.trim();
+    }
+    if (d.kind === 'definition' && answer === 'approve') body.hash = d.details && d.details.hash;
+    campaignRequest('/api/campaigns/' + encodeURIComponent(campaignId) + '/decisions/' + encodeURIComponent(decisionId), body)
+      .catch(function (err) { alert('Campaign ' + campaignId + ': ' + err.message); loadCampaigns(); });
+  }
+
+  function runCampaignAction(campaignId, action) {
+    if (action === 'stop' && !window.confirm('Stop campaign ' + campaignId + '? This ends it; the session stays open.')) return;
+    return campaignRequest('/api/campaigns/' + encodeURIComponent(campaignId) + '/' + action, {})
+      .then(function () {
+        if (action === 'gate') campaignNotice('Campaign ' + campaignId + ': gate started. The result appears on the campaign banner.');
+      })
+      .catch(function (err) { alert('Campaign ' + campaignId + ': ' + err.message); });
+  }
+
+  function onCampaignClick(e) {
+    var el = e.target.closest('[data-campaign-id]');
+    if (!el) return;
+    if (el.getAttribute('data-decision-id')) {
+      answerCampaignDecision(el.getAttribute('data-campaign-id'), el.getAttribute('data-decision-id'), el.getAttribute('data-answer'));
+    } else if (el.getAttribute('data-campaign-action')) {
+      runCampaignAction(el.getAttribute('data-campaign-id'), el.getAttribute('data-campaign-action'));
+    }
+  }
+  $campaignList.addEventListener('click', onCampaignClick);
+  $campaignBanner.addEventListener('click', onCampaignClick);
+
+  /**
+   * Campaign commands typed in a session's chat. `/campaign start [file]`
+   * proposes a campaign for this session; on a session a campaign holds,
+   * /gate /pause /resume /stop /status act on it. Anything else is an
+   * ordinary prompt.
+   * @returns {boolean} true when the text was a campaign command
+   */
+  function handleCampaignCommand(text) {
+    var inst = instances.get(activeInstanceId);
+    var start = /^\/campaign\s+start(?:\s+(\S+))?\s*$/.exec(text);
+    if (start) {
+      var body = { instanceId: activeInstanceId };
+      if (start[1]) body.file = start[1];
+      campaignRequest('/api/campaigns', body).then(function (data) {
+        campaignNotice('Campaign ' + data.campaign.campaignId + ' proposed. Approve its campaign file on the banner above to start it.');
+      }).catch(function (err) { campaignNotice('Campaign not started: ' + err.message); });
+      return true;
+    }
+    var c = campaignForInstance(inst);
+    var m = /^\/(gate|pause|resume|stop|status)(?:\s+(\S+))?\s*$/.exec(text);
+    if (!c || !m) return false;
+    if (m[1] === 'status') {
+      var lines = ['Campaign ' + c.campaignId + ': ' + (CAMPAIGN_STATUS_LABELS[c.status] || c.status) + (c.statusReason ? ' (' + c.statusReason + ')' : '')];
+      (c.milestones || []).forEach(function (ms) {
+        lines.push((ms.active ? '> ' : '  ') + ms.id + ': ' + (ms.lastRun ? (ms.lastRun.passed ? 'gate passed' : 'gate failed') : 'gate not run'));
+      });
+      if ((c.pendingDecisions || []).length) lines.push(c.pendingDecisions.length + ' decision(s) waiting for you.');
+      campaignNotice(lines.join('\n'));
+      return true;
+    }
+    if (m[1] === 'gate' && m[2]) {
+      campaignRequest('/api/campaigns/' + encodeURIComponent(c.campaignId) + '/gate', { milestone: m[2] })
+        .then(function () { campaignNotice('Campaign ' + c.campaignId + ': gate of ' + m[2] + ' started.'); })
+        .catch(function (err) { campaignNotice('Gate not started: ' + err.message); });
+      return true;
+    }
+    runCampaignAction(c.campaignId, m[1]);
+    return true;
+  }
+
   function escapeHtml(str) {
     var div = document.createElement('div');
     div.appendChild(document.createTextNode(str));
@@ -3410,11 +3804,21 @@
     return escaped;
   }
 
-  function formatTime(ts) {
+  /**
+   * A message's time: the time alone for today, with the day for any
+   * other date, so a session read days later still says when it was.
+   * `now` is for tests.
+   */
+  function formatTime(ts, now) {
     var d = new Date(ts);
+    if (isNaN(d.getTime())) return '';
     var h = d.getHours().toString().padStart(2, '0');
     var m = d.getMinutes().toString().padStart(2, '0');
-    return h + ':' + m;
+    var today = now ? new Date(now) : new Date();
+    if (d.toDateString() === today.toDateString()) return h + ':' + m;
+    var opts = { day: 'numeric', month: 'short' };
+    if (d.getFullYear() !== today.getFullYear()) opts.year = 'numeric';
+    return d.toLocaleDateString(undefined, opts) + ' ' + h + ':' + m;
   }
 
   // ---- Past Sessions ----
@@ -3755,18 +4159,29 @@
     resumeSession(sessionId, cwd, project, agentType);
   }
 
+  // The past session being opened, so a slow resume that finishes after
+  // you moved on does not pull you back to it.
+  var pendingResume = 0;
+
   function resumeSession(sessionId, cwd, project, agentType) {
+    var token = ++pendingResume;
     // Show loading state on the card
     var card = $sessionsList.querySelector('[data-session-id="' + sessionId + '"]');
     if (card) {
       card.classList.add('resuming');
-      card.innerHTML = '<div class="card-top"><span class="card-name">' + escapeHtml(project) + '</span><span class="badge badge-busy">loading...</span></div>';
+      card.innerHTML = '<div class="card-top"><span class="card-name">' + escapeHtml(project) + '</span>' +
+        '<span class="badge badge-busy"><span class="inline-spinner"></span> loading</span></div>';
     }
+    // Switch to it at once: resuming starts an agent and reads the
+    // transcript, which takes a few seconds on a long session.
+    showResumeLoading(project);
 
-    // Fetch history and resume in parallel
-    var historyPromise = authFetch('/api/sessions/' + sessionId + '/history')
+    // Only the last page: older messages load as you scroll up, as for
+    // any other session. The whole history of a long session is slow to
+    // fetch and slower to render.
+    var historyPromise = authFetch('/api/sessions/' + sessionId + '/history?tail=' + HISTORY_PAGE_SIZE)
       .then(function (r) { return r.json(); })
-      .catch(function () { return []; });
+      .catch(function () { return null; });
 
     var resumePromise = authFetch('/api/sessions/' + sessionId + '/resume', {
       method: 'POST',
@@ -3778,21 +4193,30 @@
 
     Promise.all([historyPromise, resumePromise])
     .then(function (results) {
-      var history = results[0];
+      var page = results[0];
       var resumeResult = results[1];
+      var stillWanted = function () { return token === pendingResume && activeInstanceId === null; };
 
       if (resumeResult.instanceId) {
         // Wait for the instance to appear, then inject history and open
         var tryOpen = function (attempts) {
           if (instances.has(resumeResult.instanceId)) {
             var inst = instances.get(resumeResult.instanceId);
-            // Prepend history before any new messages
-            if (history.length > 0) {
-              inst.conversation = history.concat(inst.conversation || []);
+            var messages = page && Array.isArray(page.messages) ? page.messages : [];
+            if (messages.length > 0) {
+              var total = page.total || messages.length;
+              // Prepend history before any new messages
+              inst.conversation = messages.concat(inst.conversation || []);
+              inst._historyLen = total;
+              inst._totalMessages = total;
+              inst._loadedFrom = total - messages.length;
+              inst._historyLoaded = true;
             }
-            openDetail(resumeResult.instanceId);
+            if (stillWanted()) openDetail(resumeResult.instanceId);
           } else if (attempts > 0) {
             setTimeout(function () { tryOpen(attempts - 1); }, 500);
+          } else if (stillWanted()) {
+            showResumeFailed('The session did not start in time. Try again from the list.');
           }
         };
         tryOpen(6);
@@ -3801,8 +4225,28 @@
           card.classList.remove('resuming');
           card.innerHTML = '<div class="card-top"><span class="card-name">' + escapeHtml(project) + '</span><span class="badge badge-disconnected">error</span></div>';
         }
+        if (stillWanted()) showResumeFailed('Could not open this session: ' + resumeResult.error);
       }
     });
+  }
+
+  /** The detail panel while a past session opens: its name and a spinner. */
+  function showResumeLoading(project) {
+    if (typeof closeConvSearch === 'function') closeConvSearch();
+    activeInstanceId = null;
+    if (isDesktop()) {
+      highlightSelectedCard(null);
+    } else {
+      $viewList.classList.add('hidden');
+      $viewDetail.classList.remove('hidden');
+    }
+    $detailName.textContent = truncate(project || 'Session', 80);
+    $detailName.classList.remove('detail-name-loading');
+    showLoading($conversation, 'Loading session...');
+  }
+
+  function showResumeFailed(text) {
+    $conversation.innerHTML = '<div class="loading-message loading-failed">' + escapeHtml(text) + '</div>';
   }
 
   function timeAgo(ts) {

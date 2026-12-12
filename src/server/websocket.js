@@ -14,6 +14,10 @@ const { PiJsonlAdapter } = require('./pi-jsonl-adapter');
 const { GooseScanner } = require('./goose-scanner');
 const { SessionController, transcriptActivity, readTranscriptTail } = require('./session-control');
 
+// Upper bound on the background-task count an agent may report; anything
+// larger is not a real count and is dropped.
+const MAX_BACKGROUND_TASKS = 1000;
+
 /**
  * Decide on an upgrade before it is accepted.
  *
@@ -197,6 +201,12 @@ function setupWebSocket(server, instanceManager, getAuthState, pushManager, outb
 
   // Who may drive a session changed: taken over, or handed back after
   // someone picked it up again in VSCode or a terminal.
+  instanceManager.on('instance:title', (data) => {
+    const inst = instanceManager.get(data.id);
+    if (inst && InstanceManager.isInternalInstance(inst)) return;
+    broadcastToDashboards({ type: 'instance:title', ...data });
+  });
+
   instanceManager.on('instance:control', (data) => {
     const inst = instanceManager.get(data.id);
     if (inst && InstanceManager.isInternalInstance(inst)) return;
@@ -272,7 +282,8 @@ function setupWebSocket(server, instanceManager, getAuthState, pushManager, outb
   }
 
   // --- Auto-discovery: scan for active JSONL sessions ---
-  const scanner = new SessionScanner();
+  // A desk session whose inbox hook is running stays, however quiet.
+  const scanner = new SessionScanner({ keepAlive: opts.keepDeskSession || null });
 
   scanner.on('session:discovered', (data) => {
     const { sessionId, transcriptPath, cwd, projectName, firstPrompt } = data;
@@ -549,7 +560,7 @@ function setupWebSocket(server, instanceManager, getAuthState, pushManager, outb
       ws.on('message', (raw) => {
         try {
           const msg = JSON.parse(raw);
-          handleAgentMessage(instanceId, msg, instanceManager, activeWatchers);
+          handleAgentMessage(instanceId, msg, instanceManager, activeWatchers, opts.browserGuard || null);
         } catch (e) {
           // ignore malformed messages
         }
@@ -566,6 +577,7 @@ function setupWebSocket(server, instanceManager, getAuthState, pushManager, outb
 
   // Expose scanners for cleanup
   wss.scanner = scanner;
+  wss.adoptClaudeSession = (sessionId) => scanner.adopt(sessionId);
   wss.codexScanner = codexScanner;
   wss.geminiScanner = geminiScanner;
   wss.opencodeScanner = opencodeScanner;
@@ -642,8 +654,14 @@ function handleDashboardMessage(msg, instanceManager, controller, broadcastToDas
   }
 }
 
-function handleAgentMessage(instanceId, msg, instanceManager, activeWatchers) {
+function handleAgentMessage(instanceId, msg, instanceManager, activeWatchers, browserGuard) {
   switch (msg.type) {
+    case 'browser_tabs':
+      // Where each tab of a browser session is now, from a tool result's
+      // Tab Context. Only for this connection's own instance, and only
+      // when it is a browser session; observeTabs checks every entry.
+      if (browserGuard && (Array.isArray(msg.tabs) || msg.tabs === null)) browserGuard.observeTabs(instanceId, msg.tabs);
+      break;
     case 'status':
       // If JSONL watcher is active, it provides status via stop_reason detection
       if (!activeWatchers.has(instanceId)) {
@@ -652,7 +670,13 @@ function handleAgentMessage(instanceId, msg, instanceManager, activeWatchers) {
         const stopReason = typeof msg.stopReason === 'string' && /^[a-z_]{1,32}$/.test(msg.stopReason)
           ? msg.stopReason
           : null;
-        instanceManager.updateStatus(instanceId, msg.status, { stopReason });
+        // How much background work the agent still has running; a small
+        // non-negative integer or nothing.
+        const backgroundTasks = Number.isInteger(msg.backgroundTasks)
+          && msg.backgroundTasks >= 0 && msg.backgroundTasks <= MAX_BACKGROUND_TASKS
+          ? msg.backgroundTasks
+          : null;
+        instanceManager.updateStatus(instanceId, msg.status, { stopReason, backgroundTasks });
       }
       break;
     case 'message':

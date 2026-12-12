@@ -18,6 +18,25 @@ function isInternalInstance(inst) {
   return !!(inst && inst.source && INTERNAL_SOURCES.has(inst.source));
 }
 
+// Longest first prompt kept on an instance; the listings cap it further.
+const MAX_FIRST_PROMPT_CHARS = 500;
+
+/**
+ * The text of a prompt the session's driver gave, or null. A session polpo
+ * starts has no transcript to take its first prompt from, so it is the
+ * first one it receives. Messages from other agents are not the driver's
+ * prompt, nor is polpo's framing of them read back from the transcript.
+ */
+function firstPromptOf(m) {
+  if (!m || m.role !== 'user' || typeof m.content !== 'string') return null;
+  if (m.contentType && m.contentType !== 'text') return null;
+  if (m.source === 'message') return null;
+  if (m.content.indexOf('<<polpo-message ') !== -1) return null;
+  const text = m.content.trim();
+  if (!text) return null;
+  return text.length > MAX_FIRST_PROMPT_CHARS ? text.slice(0, MAX_FIRST_PROMPT_CHARS) : text;
+}
+
 class InstanceManager extends EventEmitter {
   constructor() {
     super();
@@ -52,6 +71,9 @@ class InstanceManager extends EventEmitter {
       transcriptPath: info.transcriptPath || null,
       canReceivePrompts: info.canReceivePrompts !== undefined ? info.canReceivePrompts : true,
       firstPrompt: info.firstPrompt || null,
+      // A label its creator gave it (a gateway task's title), shown
+      // instead of the first prompt.
+      title: info.title || null,
       agentType: info.agentType || 'claude',
       // Origin tag, e.g. 'gateway:openclaw', 'mind', or null for user-started.
       // Used by the dashboard to distinguish programmatic agents from manual ones.
@@ -105,6 +127,7 @@ class InstanceManager extends EventEmitter {
         heldBy: inst.heldBy || null,
         permissionMode: inst.permissionMode || null,
         firstPrompt: inst.firstPrompt,
+        title: inst.title || null,
         agentType: inst.agentType,
         source: inst.source,
       }));
@@ -117,6 +140,10 @@ class InstanceManager extends EventEmitter {
    *   when it knows. Carried on the status event so a listener can tell
    *   an agent that finished ('end_turn') from one a guardrail stopped
    *   ('refusal'): both arrive as a plain 'idle' otherwise.
+   * @param {?number} [meta.backgroundTasks] - background work the agent
+   *   still has running. Above zero on an idle, the agent will continue
+   *   on its own when that work finishes; a caller waiting for its final
+   *   answer must not stop it yet.
    */
   updateStatus(id, status, meta) {
     const instance = this.instances.get(id);
@@ -125,8 +152,12 @@ class InstanceManager extends EventEmitter {
       instance.lastActivity = Date.now();
       const stopReason = meta && typeof meta.stopReason === 'string' ? meta.stopReason : null;
       if (status === 'idle') instance.lastStopReason = stopReason;
+      const backgroundTasks = meta && Number.isInteger(meta.backgroundTasks) && meta.backgroundTasks >= 0
+        ? meta.backgroundTasks
+        : null;
       const event = { id, status };
       if (stopReason) event.stopReason = stopReason;
+      if (backgroundTasks) event.backgroundTasks = backgroundTasks;
       this.emit('instance:status', event);
     }
   }
@@ -147,6 +178,10 @@ class InstanceManager extends EventEmitter {
       };
       instance.conversation.push(stamped);
       instance.lastActivity = Date.now();
+      if (!instance.firstPrompt) {
+        const first = firstPromptOf(stamped);
+        if (first) instance.firstPrompt = first;
+      }
       // Keep only last 200 messages per instance to manage memory
       if (instance.conversation.length > 200) {
         instance.conversation = instance.conversation.slice(-200);
@@ -162,6 +197,14 @@ class InstanceManager extends EventEmitter {
    * shows the takeover banner instead of the prompt box. `heldBy` names
    * who took it over ('dashboard', 'gateway:<client>'), or null.
    */
+  /** Give an instance a label to show instead of its first prompt. */
+  setTitle(id, title) {
+    const instance = this.instances.get(id);
+    if (!instance) return;
+    instance.title = typeof title === 'string' && title ? title : null;
+    this.emit('instance:title', { id, title: instance.title });
+  }
+
   setControl(id, control) {
     const instance = this.instances.get(id);
     if (!instance || !control) return;

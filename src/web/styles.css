@@ -389,6 +389,17 @@ main {
   white-space: nowrap;
 }
 
+/* The start of a session id: tells apart sessions with the same title. */
+.session-chip {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(148,163,184,0.12);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
 .agent-claude {
   background: rgba(124,58,237,0.15);
   color: var(--accent-light);
@@ -600,6 +611,10 @@ main {
   padding: 20px 12px;
   color: var(--text-muted);
   font-size: 13px;
+}
+
+.loading-message.loading-failed::before {
+  display: none;
 }
 
 .loading-message::before {
@@ -1596,6 +1611,21 @@ h5.plan-h { font-size: 13px; }
 .msg-user.from-mobile {
   background: #7c3aed;
   border: 1px solid rgba(255,255,255,0.15);
+}
+
+/* A message from another agent, not from you. */
+.msg-user.from-agent {
+  background: var(--bg-card);
+  color: var(--text);
+  border: 1px solid rgba(234,179,8,0.45);
+}
+
+.msg-sender {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--yellow);
+  margin-bottom: 4px;
+  overflow-wrap: anywhere;
 }
 
 /* Optimistic-render states.
@@ -3632,4 +3662,91 @@ h5.plan-h { font-size: 13px; }
 .btn-changes {
   font-weight: 700;
   font-size: 14px;
+}
+
+/* ---- Campaigns ---- */
+.campaign-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 12px;
+}
+
+.campaign-card,
+.campaign-banner {
+  padding: 10px 12px;
+  background: var(--bg-card);
+  border: 1px solid rgba(124,58,237,0.35);
+  border-radius: var(--radius);
+}
+
+.campaign-banner {
+  margin: 10px 12px 0;
+  margin-left: calc(12px + var(--safe-left));
+  margin-right: calc(12px + var(--safe-right));
+  flex-shrink: 0;
+}
+
+.campaign-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 14px;
+}
+
+.campaign-head strong {
+  color: var(--accent-light);
+}
+
+.campaign-status {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 10px;
+  background: rgba(255,255,255,0.08);
+  color: var(--text-muted);
+}
+
+.campaign-status.campaign-active { background: rgba(34,197,94,0.15); color: #4ade80; }
+.campaign-status.campaign-awaiting_definition { background: rgba(234,179,8,0.15); color: var(--yellow); }
+
+.campaign-line {
+  margin-top: 6px;
+  font-size: 13px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.campaign-gate-pass { color: #4ade80; }
+.campaign-gate-fail { color: #f87171; }
+
+.campaign-decision {
+  margin-top: 8px;
+  padding: 8px;
+  background: rgba(234,179,8,0.08);
+  border: 1px solid rgba(234,179,8,0.2);
+  border-radius: var(--radius-sm);
+}
+
+.campaign-decision pre {
+  margin: 6px 0 0;
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  font-family: 'SF Mono', 'Fira Code', monospace;
+  color: var(--text);
+}
+
+.campaign-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.campaign-actions .btn {
+  padding: 6px 12px;
+  font-size: 13px;
 }

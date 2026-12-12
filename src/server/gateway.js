@@ -38,10 +38,15 @@ const { scanSessions, loadHistory } = require('./sessions');
 const { redact, redactDeep } = require('./redact');
 const { analyzeProfile } = require('./profile-analyzer');
 const { makeLogger } = require('../util/logger');
-const { resolveClientLabel } = require('./gateway-tasks');
+const { resolveClientLabel, VALID_AGENT_TYPES, checkCwd, checkTitle, checkModel } = require('./gateway-tasks');
+const { parseSites } = require('./browser-guard');
 const InstanceManager = require('./instances');
 const sessionControl = require('./session-control');
 const { capTail, goalFinalOutput } = require('../mind/goal-output');
+const { campaignErrorStatus } = require('../campaign');
+const { checkRelay, DECISION_ID_RE, MAX_ANSWER_TEXT } = require('../campaign/decisions');
+const { ID_RE: CAMPAIGN_ID_RE } = require('../campaign/definition');
+const { MESSAGE_ID_RE, SessionMessages } = require('./session-messages');
 
 const log = makeLogger('gateway');
 
@@ -52,6 +57,15 @@ const log = makeLogger('gateway');
  * @param {object} [opts.uploadStore] - GatewayUploadStore (enables POST /v1/uploads)
  * @param {object} [opts.instanceManager] - InstanceManager (enables /v1/search live walk,
  *   /v1/sessions live merge, /v1/sessions/:id live fallback)
+ * @param {object} [opts.campaigns] - CampaignManager (enables /v1/campaigns, /v1/decisions)
+ * @param {boolean} [opts.campaignControl] - allow acting on campaigns, not just reading them
+ * @param {Set<string>} [opts.allowedPermissionModes] - permission modes a caller may
+ *   choose for a session it drives
+ * @param {object} [opts.approvals] - shared PendingApprovals
+ * @param {boolean} [opts.approvalControl] - let a caller answer, with the user's words,
+ *   the approvals of the sessions it drives
+ * @param {object} [opts.messages] - SessionMessages (enables /v1/instances/:id/messages,
+ *   POLPO_GATEWAY_MESSAGES=1)
  * @param {object} [opts.mind] - Alien Mind handle (enables /v1/goals).
  *   Shape: { coordinator } — coordinator must implement submitGoal,
  *   getActiveGoals, cancelGoal, and emit 'goal:event' for SSE relay.
@@ -71,6 +85,19 @@ function createGatewayRouter(opts) {
   // had at the desk ('auto', say). Off by default: the caller then gets
   // the same automatic approvals you have at your desk.
   const inheritPermissionMode = opts.inheritPermissionMode === true;
+  // The permission modes a caller may choose for a session it drives
+  // (POLPO_GATEWAY_ALLOWED_PERMISSION_MODES). Empty: it chooses none.
+  const allowedPermissionModes = opts.allowedPermissionModes instanceof Set ? opts.allowedPermissionModes : new Set();
+  // Approvals of the sessions a caller drives, which it may relay to you
+  // and answer with your words (POLPO_GATEWAY_APPROVALS=1).
+  const approvals = opts.approvals || null;
+  const approvalControl = opts.approvalControl === true && !!approvals;
+  // Browser sessions (POLPO_GATEWAY_BROWSER=1, which also needs session
+  // control and approvals): the guard that decides on every browser tool
+  // call. Null when the host does not run them.
+  const browserGuard = (opts.browserGuard && sessionControlCtl && approvalControl) ? opts.browserGuard : null;
+  // Messages from other agents into live sessions (POLPO_GATEWAY_MESSAGES=1).
+  const messages = opts.messages || null;
 
   /**
    * Who is calling, by the same ladder as /v1/tasks: explicit client
@@ -136,6 +163,24 @@ function createGatewayRouter(opts) {
       status: 'ok',
       version: require('../../package.json').version,
       activeTasks: taskManager._activeTaskCount(),
+      // What a caller driving a session may do, so it can tell the user
+      // before it is refused.
+      sessionControl: {
+        enabled: !!opts.sessionControl,
+        permissionModes: [...allowedPermissionModes],
+        approvals: approvalControl,
+        browser: {
+          enabled: !!browserGuard,
+          grantMaxMinutes: browserGuard ? browserGuard.grantMaxMinutes : null,
+        },
+      },
+      // Messages to live sessions. Which senders skip the hold is not
+      // said: it would tell a caller which name to claim.
+      messages: {
+        enabled: !!messages,
+        ttlMinutes: messages ? Math.round(messages.ttlMs / 60_000) : null,
+        deskSessions: !!(messages && messages.desk),
+      },
     });
   });
 
@@ -408,12 +453,27 @@ function createGatewayRouter(opts) {
   }
 
   // GET /v1/instances: every live instance, newest activity first.
+  // A live instance as callers see it; with messages on, whether a message
+  // can reach it now (takesMessages), so a caller need not guess from
+  // origin and canReceivePrompts.
+  function describeLive(inst) {
+    const out = sessionControl.describeInstance(inst);
+    if (messages) {
+      out.takesMessages = !NOT_DRIVABLE.has(sessionControl.originOf(inst)) && !messages.refusal(inst);
+      // A desk session takes a message at once only while its hook waits;
+      // otherwise at the end of its next turn.
+      const waiting = typeof messages.inboxWaiting === 'function' ? messages.inboxWaiting(inst) : null;
+      if (waiting !== null) out.inboxWaiting = waiting;
+    }
+    return out;
+  }
+
   router.get('/instances', catalogueLimiter, (req, res) => {
     if (!instanceManager) return res.status(503).json({ error: 'instances_not_supported' });
     const list = (instanceManager.getAll() || [])
       .map((summary) => findInstance(summary.id))
       .filter(Boolean)
-      .map(sessionControl.describeInstance)
+      .map(describeLive)
       .sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0));
     res.json({ instances: list });
   });
@@ -426,7 +486,7 @@ function createGatewayRouter(opts) {
     }
     const inst = findInstance(req.params.id);
     if (!inst) return res.status(404).json({ error: 'instance_not_found' });
-    res.json(sessionControl.describeInstance(inst));
+    res.json(describeLive(inst));
   });
 
   // GET /v1/instances/:id/conversation?since=<seq>&limit=<n>: messages
@@ -464,8 +524,15 @@ function createGatewayRouter(opts) {
     switch (code) {
       case 'instance_not_found': return 404;
       case 'session_busy':
+      case 'takeover_required':
       case 'session_resumed_elsewhere': return 409;
-      case 'no_session': return 400;
+      case 'no_session':
+      case 'invalid_permission_mode':
+      case 'permission_mode_unsupported':
+      case 'browser_unsupported':
+      case 'browser_auto_mode':
+      case 'isolated_auto_mode': return 400;
+      case 'browser_not_enabled': return 403;
       case 'agent_not_connected': return 502;
       default: return 500;
     }
@@ -476,6 +543,59 @@ function createGatewayRouter(opts) {
     if (out.status) body.status = out.status;
     if (out.writer) body.writer = out.writer;
     return res.status(controlStatus(out.error)).json(body);
+  }
+
+  /**
+   * The permission mode a caller asked for, checked against what the host
+   * allows. undefined when it asked for none; null after responding.
+   */
+  function requestedPermissionMode(res, body) {
+    if (body.permissionMode === undefined) return undefined;
+    if (!allowedPermissionModes.size) {
+      res.status(403).json({
+        error: 'permission_mode_not_enabled',
+        message: 'This host does not let gateway callers choose a permission mode.',
+      });
+      return null;
+    }
+    if (typeof body.permissionMode !== 'string' || !allowedPermissionModes.has(body.permissionMode)) {
+      res.status(400).json({
+        error: 'permission_mode_not_allowed',
+        message: 'permissionMode must be one of the modes this host allows.',
+        allowed: [...allowedPermissionModes],
+      });
+      return null;
+    }
+    return body.permissionMode;
+  }
+
+  /**
+   * AskUserQuestion answers: question text to the chosen answer. A copy
+   * with only plain string pairs, or null when malformed.
+   */
+  function checkAnswers(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const keys = Object.keys(raw);
+    if (!keys.length || keys.length > 20) return null;
+    const out = {};
+    for (const k of keys) {
+      const v = raw[k];
+      // Merged into the tool's input: no key that could reach a prototype.
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') return null;
+      if (k.length > 1000 || typeof v !== 'string' || v.length > MAX_ANSWER_TEXT) return null;
+      out[k] = v;
+    }
+    return out;
+  }
+
+  function capChars(text, max) {
+    const t = String(text == null ? '' : text);
+    return t.length > max ? t.slice(0, max - 3) + '...' : t;
+  }
+
+  /** Whether a gateway caller drives this session (not you, not a campaign). */
+  function heldByGateway(inst) {
+    return typeof inst.heldBy === 'string' && inst.heldBy.indexOf('gateway:') === 0 && inst.canReceivePrompts !== false;
   }
 
   /** Common checks; returns the instance, or null after responding. */
@@ -501,13 +621,18 @@ function createGatewayRouter(opts) {
   }
 
   // POST /v1/instances/:id/takeover: start driving an idle session.
+  // { permissionMode? }: one of the modes the host allows; without it the
+  // session runs as POLPO_GATEWAY_INHERIT_PERMISSION_MODE says.
   router.post('/instances/:id/takeover', controlLimiter, smallJson, async (req, res) => {
     const inst = drivableInstance(req, res);
     if (!inst) return;
+    const permissionMode = requestedPermissionMode(res, req.body || {});
+    if (permissionMode === null) return;
     try {
       const out = await sessionControlCtl.takeover(inst.id, {
         heldBy: 'gateway:' + clientLabelFor(req, req.body),
         inheritPermissionMode,
+        permissionMode,
         serverUrl: 'ws://127.0.0.1:' + req.socket.localPort,
       });
       if (!out.ok) return sendControlFailure(res, out);
@@ -517,6 +642,110 @@ function createGatewayRouter(opts) {
       log.error('/v1/instances/:id/takeover failed:', err && err.message);
       res.status(500).json({ error: 'takeover_failed' });
     }
+  });
+
+  // POST /v1/instances: start a new session the caller drives, held by it
+  // from the start, under the same rules as a takeover.
+  // { agentType?, cwd, prompt?, model?, permissionMode?, title?, browser? }
+  // browser: { sites: ["portal.example.it", "*.example.it"] } runs it with
+  // Claude in Chrome under polpo's browser guard (POLPO_GATEWAY_BROWSER=1).
+  router.post('/instances', controlLimiter, smallJson, async (req, res) => {
+    if (!sessionControlCtl) return res.status(503).json({ error: 'session_control_not_enabled' });
+    const body = req.body || {};
+    const agentType = body.agentType === undefined ? 'claude' : body.agentType;
+    if (typeof agentType !== 'string' || !VALID_AGENT_TYPES.has(agentType)) {
+      return res.status(400).json({ error: 'invalid_agentType', validTypes: [...VALID_AGENT_TYPES] });
+    }
+    let cwd;
+    try {
+      cwd = checkCwd(body.cwd);
+      checkTitle(body.title);
+      checkModel(body.model);
+    } catch (err) {
+      const out = { error: err.code || 'invalid_body' };
+      if (err.limit) out.limit = err.limit;
+      return res.status(mapErrorStatus(err.code)).json(out);
+    }
+    let prompt = null;
+    if (body.prompt !== undefined && body.prompt !== null) {
+      if (typeof body.prompt !== 'string' || !body.prompt.trim() || body.prompt.length > MAX_PROMPT_CHARS) {
+        return res.status(400).json({ error: 'invalid_prompt' });
+      }
+      prompt = body.prompt;
+    }
+    const permissionMode = requestedPermissionMode(res, body);
+    if (permissionMode === null) return;
+    let browser;
+    if (body.browser !== undefined) {
+      if (!browserGuard) {
+        return res.status(403).json({
+          error: 'browser_not_enabled',
+          message: 'This host does not run browser sessions (POLPO_GATEWAY_BROWSER=1, with session control and approvals).',
+        });
+      }
+      const b = body.browser;
+      if (!b || typeof b !== 'object' || Array.isArray(b) || Object.keys(b).some((k) => k !== 'sites')) {
+        return res.status(400).json({ error: 'invalid_browser', message: 'browser is { sites: [host names] }.' });
+      }
+      const parsed = parseSites(b.sites);
+      if (!parsed.ok) return res.status(400).json({ error: 'invalid_browser_sites', message: parsed.message });
+      browser = { sites: parsed.sites };
+    }
+    const label = clientLabelFor(req, body);
+    try {
+      const out = await sessionControlCtl.start({
+        agentType,
+        cwd,
+        model: body.model || undefined,
+        name: body.title ? body.title.trim() : undefined,
+        heldBy: 'gateway:' + label,
+        permissionMode,
+        browser,
+        serverUrl: 'ws://127.0.0.1:' + req.socket.localPort,
+      });
+      if (!out.ok) return sendControlFailure(res, out);
+      if (body.title && instanceManager && typeof instanceManager.setTitle === 'function') {
+        instanceManager.setTitle(out.instanceId, body.title.trim());
+      }
+      if (browser) log.info(`Browser session ${out.instanceId} started for gateway:${label} on ${browser.sites.join(', ')}`);
+      let queued = null;
+      if (prompt) {
+        const sent = sessionControlCtl.sendPrompt(out.instanceId, prompt, { source: 'gateway:' + label, requireDelivery: true });
+        if (!sent.ok) {
+          return res.status(502).json({ error: sent.error, message: sent.message, instanceId: out.instanceId });
+        }
+        queued = sent.queued;
+      }
+      const after = findInstance(out.instanceId);
+      res.status(201).json({
+        instanceId: out.instanceId,
+        queued,
+        instance: after ? sessionControl.describeInstance(after) : null,
+      });
+    } catch (err) {
+      log.error('POST /v1/instances failed:', err && err.message);
+      res.status(500).json({ error: 'start_failed' });
+    }
+  });
+
+  // GET /v1/instances/:id/approval/screenshot: the screenshot attached to
+  // the browser plan the session waits on (approvalType 'browser_plan').
+  // Only that one: nothing else on the machine is reachable here.
+  router.get('/instances/:id/approval/screenshot', controlLimiter, (req, res) => {
+    if (!approvalControl) return res.status(403).json({ error: 'approval_control_not_enabled' });
+    const inst = drivableInstance(req, res);
+    if (!inst) return;
+    if (!heldByGateway(inst)) return res.status(409).json({ error: 'not_held_by_gateway' });
+    const plan = browserGuard ? browserGuard.pendingPlan(inst.id) : null;
+    const pending = approvals.current(inst.id);
+    if (!plan || !pending || pending.toolUseId !== plan.toolUseId) {
+      return res.status(404).json({ error: 'no_pending_screenshot' });
+    }
+    res.set('Content-Type', plan.mime);
+    res.set('Cache-Control', 'no-store');
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('Content-Disposition', 'inline');
+    res.send(plan.buffer);
   });
 
   // POST /v1/instances/:id/prompt { text }: send a prompt into a session
@@ -553,8 +782,255 @@ function createGatewayRouter(opts) {
       return res.status(409).json({ error: 'takeover_required' });
     }
     const sent = instanceManager.sendToAgent(inst.id, { type: 'abort' });
+    // An abort ends any browser grant, whether or not the agent heard it.
+    if (browserGuard) browserGuard.revokeGrants(inst.id);
     if (!sent) return res.status(502).json({ error: 'agent_not_connected' });
     instanceManager.updateStatus(inst.id, 'idle');
+    res.json({ ok: true });
+  });
+
+  // POST /v1/instances/:id/permission-mode { permissionMode }: change the
+  // mode of a session the caller drives, between turns. Only modes the
+  // host lists in POLPO_GATEWAY_ALLOWED_PERMISSION_MODES.
+  router.post('/instances/:id/permission-mode', controlLimiter, smallJson, (req, res) => {
+    const inst = drivableInstance(req, res);
+    if (!inst) return;
+    const body = req.body || {};
+    if (body.permissionMode === undefined) return res.status(400).json({ error: 'permission_mode_required' });
+    const mode = requestedPermissionMode(res, body);
+    if (mode === null) return;
+    if (!heldByGateway(inst)) {
+      return res.status(409).json({
+        error: inst.heldBy ? 'held_elsewhere' : 'takeover_required',
+        message: inst.heldBy
+          ? 'This session is driven by ' + inst.heldBy + ', not through the gateway.'
+          : 'polpo is only watching this session. Take it over first, once it is idle.',
+      });
+    }
+    const label = clientLabelFor(req, body);
+    const out = sessionControlCtl.setPermissionMode(inst.id, mode, { by: 'gateway:' + label });
+    if (!out.ok) return sendControlFailure(res, out);
+    log.info('Permission mode of ' + inst.id + ' set to ' + mode + ' by gateway:' + label);
+    res.json({ ok: true, permissionMode: out.permissionMode });
+  });
+
+  // ---- Messages from other agents (opt-in) ----
+  //
+  // A caller tells a session something without taking it over: polpo
+  // holds the message until you let it through at the dashboard, then
+  // delivers it between turns, framed as the sender's and not yours. A
+  // caller can never let its own message through. Off unless the host
+  // sets POLPO_GATEWAY_MESSAGES=1.
+
+  const messageLimiter = createPerTokenRateLimit({ windowMs: 60_000, max: 20 });
+
+  function messageStatus(code) {
+    switch (code) {
+      case 'instance_not_found':
+      case 'message_not_found': return 404;
+      case 'not_driven_by_polpo':
+      case 'campaign_session':
+      case 'browser_session':
+      case 'too_many_messages':
+      case 'no_inbox_hook':
+      case 'bypass_session':
+      case 'unknown_permission_mode': return 409;
+      case 'invalid_from':
+      case 'invalid_for':
+      case 'invalid_text': return 400;
+      default: return 500;
+    }
+  }
+
+  /** The session a message is for; null after responding. */
+  function messageInstance(req, res) {
+    if (!messages) {
+      res.status(503).json({ error: 'messages_not_enabled' });
+      return null;
+    }
+    if (!sessionControl.INSTANCE_ID_RE.test(req.params.id)) {
+      res.status(400).json({ error: 'invalid_instance_id' });
+      return null;
+    }
+    const inst = findInstance(req.params.id);
+    if (!inst) {
+      res.status(404).json({ error: 'instance_not_found' });
+      return null;
+    }
+    if (NOT_DRIVABLE.has(sessionControl.originOf(inst))) {
+      res.status(400).json({ error: 'not_a_coding_session', origin: sessionControl.originOf(inst) });
+      return null;
+    }
+    return inst;
+  }
+
+  // POST /v1/instances/:id/messages { from, for?, text }
+  router.post('/instances/:id/messages', messageLimiter, smallJson, (req, res) => {
+    const inst = messageInstance(req, res);
+    if (!inst) return;
+    const body = req.body || {};
+    const client = clientLabelFor(req, body);
+    const out = messages.submit(inst.id, { from: body.from, for: body.for, text: body.text, client });
+    if (!out.ok) return res.status(messageStatus(out.error)).json({ error: out.error, message: out.message });
+    log.info('Message ' + out.message.messageId + ' for ' + inst.id + ' from ' + out.message.from + ' via gateway:' + client + ': ' + out.message.status);
+    res.status(202).json(out.message);
+  });
+
+  // GET /v1/instances/:id/messages/:messageId: what became of a message.
+  router.get('/instances/:id/messages/:messageId', catalogueLimiter, (req, res) => {
+    const inst = messageInstance(req, res);
+    if (!inst) return;
+    const id = String(req.params.messageId);
+    const m = MESSAGE_ID_RE.test(id) ? messages.get(id, { withReply: true }) : null;
+    if (!m || m.instanceId !== inst.id) return res.status(404).json({ error: 'message_not_found' });
+    res.json(m);
+  });
+
+  // GET /v1/instances/:id/messages/:messageId/stream: the same status as
+  // Server-Sent Events, one `message` event per change, until nothing more
+  // will change (an ending state, or the reply's turn ended). Then a `done`
+  // event and the stream closes. A stream lasts at most an hour; reconnect
+  // to keep following.
+  const MESSAGE_STREAM_MAX = 100;
+  const MESSAGE_STREAMS_PER_TOKEN = 5;
+  const MESSAGE_STREAM_MAX_MS = 60 * 60_000;
+  const messageStreams = new Map(); // token fingerprint -> open streams
+
+  router.get('/instances/:id/messages/:messageId/stream', catalogueLimiter, (req, res) => {
+    const inst = messageInstance(req, res);
+    if (!inst) return;
+    const id = String(req.params.messageId);
+    const first = MESSAGE_ID_RE.test(id) ? messages.get(id, { withReply: true }) : null;
+    if (!first || first.instanceId !== inst.id) return res.status(404).json({ error: 'message_not_found' });
+
+    const fp = tokenFingerprint(extractBearerToken(req)) || 'anonymous';
+    let open = 0;
+    for (const n of messageStreams.values()) open += n;
+    if (open >= MESSAGE_STREAM_MAX || (messageStreams.get(fp) || 0) >= MESSAGE_STREAMS_PER_TOKEN) {
+      return res.status(429).json({ error: 'too_many_streams', message: 'Too many message streams are open; poll the status instead.' });
+    }
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    messageStreams.set(fp, (messageStreams.get(fp) || 0) + 1);
+
+    let closed = false;
+    let heartbeat = null;
+    let lifetime = null;
+    const onUpdate = (u) => {
+      if (closed || !u || u.messageId !== id) return;
+      send(messages.get(id, { withReply: true }));
+    };
+    function close() {
+      if (closed) return;
+      closed = true;
+      clearInterval(heartbeat);
+      clearTimeout(lifetime);
+      messages.off('update', onUpdate);
+      const n = (messageStreams.get(fp) || 1) - 1;
+      if (n > 0) messageStreams.set(fp, n); else messageStreams.delete(fp);
+      try { res.end(); } catch {}
+    }
+    function write(type, data) {
+      try { res.write('event: ' + type + '\n' + 'data: ' + JSON.stringify(data) + '\n\n'); } catch {}
+    }
+    function send(m) {
+      if (!m) {
+        // Dropped from polpo's memory while followed.
+        write('done', { messageId: id, status: null });
+        return close();
+      }
+      write('message', m);
+      if (SessionMessages.isSettled(m)) {
+        write('done', { messageId: id, status: m.status, reply: m.reply ? m.reply.status : null });
+        close();
+      }
+    }
+
+    req.on('close', close);
+    messages.on('update', onUpdate);
+    heartbeat = setInterval(() => { try { res.write(': ping\n\n'); } catch {} }, 15000);
+    lifetime = setTimeout(close, MESSAGE_STREAM_MAX_MS);
+    if (heartbeat.unref) heartbeat.unref();
+    if (lifetime.unref) lifetime.unref();
+    send(first);
+  });
+
+  // ---- Answering approvals (opt-in) ----
+  //
+  // When the only way to reach you is the agent driving a session (a PA
+  // on Telegram), it puts the session's pending approval to you and
+  // brings your answer back, with your words verbatim. Only for sessions
+  // a gateway caller drives, and only you decide: an agent may not
+  // approve on its own. Off unless the host sets POLPO_GATEWAY_APPROVALS=1.
+  // A campaign's approvals are campaign decisions, answered there.
+
+  // POST /v1/instances/:id/approval
+  //   { toolUseId, answer: approve|reject|answer, text?, answers?, relay: { decidedBy, userMessage } }
+  router.post('/instances/:id/approval', controlLimiter, smallJson, (req, res) => {
+    if (!approvalControl) return res.status(403).json({ error: 'approval_control_not_enabled' });
+    const inst = drivableInstance(req, res);
+    if (!inst) return;
+    if (!heldByGateway(inst)) {
+      return res.status(409).json({
+        error: 'not_held_by_gateway',
+        message: 'Only the approvals of a session a gateway caller drives can be answered here.',
+        heldBy: inst.heldBy || null,
+      });
+    }
+    const body = req.body || {};
+    const relay = checkRelay(body.relay);
+    if (!relay.ok) return res.status(400).json({ error: relay.error, message: relay.message });
+    if (relay.decidedBy !== 'user') {
+      return res.status(403).json({ error: 'agent_may_not_decide', message: 'An approval must be decided by the user.' });
+    }
+    if (typeof body.toolUseId !== 'string' || !body.toolUseId || body.toolUseId.length > 200) {
+      return res.status(400).json({ error: 'invalid_tool_use_id' });
+    }
+    const pending = approvals.current(inst.id);
+    if (!pending) return res.status(409).json({ error: 'no_pending_approval' });
+    if (pending.toolUseId !== body.toolUseId) {
+      return res.status(409).json({
+        error: 'approval_superseded',
+        message: 'The session is waiting on a different approval now; put that one to the user.',
+        pendingApproval: sessionControl.describeApproval(inst.pendingApproval),
+      });
+    }
+    const isQuestion = pending.approvalType === 'question';
+    const valid = isQuestion ? ['answer', 'reject'] : ['approve', 'reject'];
+    if (!valid.includes(body.answer)) {
+      return res.status(400).json({ error: 'invalid_answer', message: 'answer must be one of: ' + valid.join(', ') + '.' });
+    }
+    if (body.text !== undefined && (typeof body.text !== 'string' || body.text.length > MAX_ANSWER_TEXT)) {
+      return res.status(400).json({ error: 'invalid_text' });
+    }
+    let answers = null;
+    if (body.answer === 'answer') {
+      answers = checkAnswers(body.answers);
+      if (!answers) return res.status(400).json({ error: 'invalid_answers', message: 'answers maps each question to the chosen answer.' });
+    }
+
+    const channel = 'gateway:' + clientLabelFor(req, body);
+    const meta = { channel, decidedBy: relay.decidedBy, userMessage: relay.userMessage };
+    const text = typeof body.text === 'string' ? body.text.trim() : '';
+    const tool = (inst.pendingApproval && inst.pendingApproval.tool) || 'a tool call';
+    let settled;
+    if (body.answer === 'approve') settled = approvals.approve(inst.id, meta);
+    else if (body.answer === 'answer') settled = approvals.answer(inst.id, answers, meta);
+    else settled = approvals.reject(inst.id, text ? 'Rejected by the user: ' + text : 'Rejected via Polpo', meta);
+    if (!settled) return res.status(409).json({ error: 'no_pending_approval' });
+
+    const verb = body.answer === 'approve' ? 'Approved' : (body.answer === 'answer' ? 'Answered' : 'Rejected');
+    log.info(verb + ' ' + tool + ' on ' + inst.id + ' through ' + channel + ', relayed from the user');
+    instanceManager.addMessage(inst.id, {
+      role: 'system',
+      content: verb + ' ' + tool + ' through ' + channel + '. The user said: "' + capChars(redact(relay.userMessage), 500) + '"',
+      source: 'polpo',
+    });
     res.json({ ok: true });
   });
 
@@ -570,12 +1046,15 @@ function createGatewayRouter(opts) {
     if (!['claude', 'codex', 'gemini', 'opencode', 'pi', 'goose'].includes(agentType)) {
       return res.status(400).json({ error: 'invalid_agent_type' });
     }
+    const permissionMode = requestedPermissionMode(res, body);
+    if (permissionMode === null) return;
     try {
       const out = await sessionControlCtl.resume(req.params.id, {
         agentType,
         cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
         heldBy: 'gateway:' + clientLabelFor(req, body),
         inheritPermissionMode,
+        permissionMode,
         serverUrl: 'ws://127.0.0.1:' + req.socket.localPort,
       });
       if (!out.ok) return sendControlFailure(res, out);
@@ -584,6 +1063,200 @@ function createGatewayRouter(opts) {
       log.error('/v1/sessions/:id/resume failed:', err && err.message);
       res.status(500).json({ error: 'resume_failed' });
     }
+  });
+
+  // ---- Campaigns ----
+  //
+  // A PA (Telegram, Slack, anything) can carry every decision of a
+  // campaign between you and polpo: it is told when one is pending, puts
+  // it to you, and brings your answer back with an attestation of who
+  // decided. Reading needs the gateway key; acting needs
+  // POLPO_GATEWAY_CAMPAIGN_CONTROL=1. See docs/campaigns.md, 4.10.
+
+  const campaigns = opts.campaigns || null;
+  const campaignControl = opts.campaignControl === true;
+  const campaignLimiter = createPerTokenRateLimit({ windowMs: 60_000, max: 60 });
+  const campaignControlLimiter = createPerTokenRateLimit({ windowMs: 60_000, max: 30 });
+
+  function sendCampaignFailure(res, out) {
+    const body = { error: out.error, message: out.message };
+    for (const k of ['errors', 'decided', 'reason', 'hash', 'status', 'decisions']) {
+      if (out[k] !== undefined) body[k] = out[k];
+    }
+    return res.status(campaignErrorStatus(out.error)).json(body);
+  }
+
+  /** The campaign of :id, or null after responding. */
+  function campaignOf(req, res, control) {
+    if (!campaigns) {
+      res.status(503).json({ error: 'campaigns_not_enabled' });
+      return null;
+    }
+    if (control && !campaignControl) {
+      res.status(403).json({ error: 'campaign_control_not_enabled' });
+      return null;
+    }
+    if (!CAMPAIGN_ID_RE.test(req.params.id)) {
+      res.status(400).json({ error: 'invalid_campaign_id' });
+      return null;
+    }
+    const c = campaigns.get(req.params.id);
+    if (!c) {
+      res.status(404).json({ error: 'campaign_not_found' });
+      return null;
+    }
+    return c;
+  }
+
+  /** Relay attestation, or null after responding. `required` for answers and stop. */
+  function relayOf(req, res, required) {
+    const body = req.body || {};
+    if (body.relay === undefined && !required) return { decidedBy: 'user', userMessage: null };
+    const r = checkRelay(body.relay);
+    if (!r.ok) {
+      res.status(400).json({ error: r.error, message: r.message });
+      return null;
+    }
+    return r;
+  }
+
+  // GET /v1/campaigns
+  router.get('/campaigns', campaignLimiter, (req, res) => {
+    if (!campaigns) return res.status(503).json({ error: 'campaigns_not_enabled' });
+    res.json({ campaigns: campaigns.list(), control: campaignControl });
+  });
+
+  // GET /v1/campaigns/:id: the ladder, gate history, pending decisions.
+  router.get('/campaigns/:id', campaignLimiter, (req, res) => {
+    const c = campaignOf(req, res, false);
+    if (!c) return;
+    res.json(campaigns.describe(c, { full: true }));
+  });
+
+  // GET /v1/campaigns/:id/ledger?since=<seq>&limit=<n>
+  router.get('/campaigns/:id/ledger', campaignLimiter, (req, res) => {
+    const c = campaignOf(req, res, false);
+    if (!c) return;
+    const since = clampNonNegativeInt(req.query && req.query.since, 0, Number.MAX_SAFE_INTEGER);
+    const limit = clampPositiveInt(req.query && req.query.limit, 100, 500);
+    res.json(campaigns.ledgerSince(c.id, since, limit));
+  });
+
+  // GET /v1/decisions?since=<cursor>: pending decisions across campaigns.
+  // Poll with the returned cursor; `closed` lists the ones settled since.
+  router.get('/decisions', campaignLimiter, (req, res) => {
+    if (!campaigns) return res.status(503).json({ error: 'campaigns_not_enabled' });
+    const since = clampNonNegativeInt(req.query && req.query.since, 0, Number.MAX_SAFE_INTEGER);
+    res.json(campaigns.decisionsSince(since));
+  });
+
+  // GET /v1/campaigns/:id/decisions/:decisionId
+  router.get('/campaigns/:id/decisions/:decisionId', campaignLimiter, (req, res) => {
+    const c = campaignOf(req, res, false);
+    if (!c) return;
+    const d = DECISION_ID_RE.test(req.params.decisionId) ? campaigns.getDecision(c.id, req.params.decisionId) : null;
+    if (!d) return res.status(404).json({ error: 'decision_not_found' });
+    res.json(d);
+  });
+
+  // POST /v1/campaigns { cwd, file?, sessionId? }: propose a campaign from
+  // a repository's campaign file. Nothing runs until its definition
+  // decision is answered by you.
+  router.post('/campaigns', campaignControlLimiter, smallJson, (req, res) => {
+    if (!campaigns) return res.status(503).json({ error: 'campaigns_not_enabled' });
+    if (!campaignControl) return res.status(403).json({ error: 'campaign_control_not_enabled' });
+    const body = req.body || {};
+    if (body.file !== undefined && typeof body.file !== 'string') return res.status(400).json({ error: 'invalid_file' });
+    const out = campaigns.create({
+      cwd: body.cwd,
+      file: body.file,
+      sessionId: body.sessionId,
+      channel: 'gateway:' + clientLabelFor(req, body),
+    });
+    if (!out.ok) return sendCampaignFailure(res, out);
+    res.status(201).json({ campaign: out.campaign, decision: out.decision });
+  });
+
+  // POST /v1/campaigns/:id/decisions/:decisionId
+  //   { answer, text?, hash?, relay: { decidedBy, userMessage } }
+  router.post('/campaigns/:id/decisions/:decisionId', campaignControlLimiter, smallJson, async (req, res) => {
+    const c = campaignOf(req, res, true);
+    if (!c) return;
+    if (!DECISION_ID_RE.test(req.params.decisionId)) return res.status(400).json({ error: 'invalid_decision_id' });
+    const relay = relayOf(req, res, true);
+    if (!relay) return;
+    const body = req.body || {};
+    try {
+      const out = await campaigns.answer(c.id, req.params.decisionId, {
+        answer: body.answer,
+        text: body.text,
+        hash: body.hash,
+        channel: 'gateway:' + clientLabelFor(req, body),
+        decidedBy: relay.decidedBy,
+        userMessage: relay.userMessage,
+      });
+      if (!out.ok) return sendCampaignFailure(res, out);
+      res.json({ decision: out.decision, campaign: out.campaign });
+    } catch (err) {
+      log.error('/v1/campaigns/:id/decisions failed:', err && err.message);
+      res.status(500).json({ error: 'answer_failed' });
+    }
+  });
+
+  // POST /v1/campaigns/:id/pause | resume | stop { text?, relay? }
+  // Stopping a campaign is yours alone: it needs relay.decidedBy "user".
+  for (const action of ['pause', 'resume', 'stop']) {
+    router.post('/campaigns/:id/' + action, campaignControlLimiter, smallJson, async (req, res) => {
+      const c = campaignOf(req, res, true);
+      if (!c) return;
+      const relay = relayOf(req, res, action === 'stop');
+      if (!relay) return;
+      if (action === 'stop' && relay.decidedBy !== 'user') {
+        return res.status(403).json({ error: 'agent_may_not_decide', message: 'Only the user can stop a campaign.' });
+      }
+      const body = req.body || {};
+      if (body.text !== undefined && (typeof body.text !== 'string' || body.text.length > 4000)) {
+        return res.status(400).json({ error: 'invalid_text' });
+      }
+      try {
+        const out = await campaigns[action](c.id, {
+          channel: 'gateway:' + clientLabelFor(req, body),
+          text: body.text,
+          decidedBy: relay.decidedBy,
+          userMessage: relay.userMessage,
+        });
+        if (!out.ok) return sendCampaignFailure(res, out);
+        res.json({ campaign: out.campaign });
+      } catch (err) {
+        log.error('/v1/campaigns/:id/' + action + ' failed:', err && err.message);
+        res.status(500).json({ error: action + '_failed' });
+      }
+    });
+  }
+
+  // POST /v1/campaigns/:id/prompt { text }: steer the campaign's session.
+  router.post('/campaigns/:id/prompt', campaignControlLimiter, smallJson, (req, res) => {
+    const c = campaignOf(req, res, true);
+    if (!c) return;
+    const body = req.body || {};
+    const out = campaigns.prompt(c.id, typeof body.text === 'string' ? body.text : '', {
+      channel: 'gateway:' + clientLabelFor(req, body),
+    });
+    if (!out.ok) return sendCampaignFailure(res, out);
+    res.json({ ok: true, instanceId: c.instanceId });
+  });
+
+  // POST /v1/campaigns/:id/gate { milestone? }: run a gate now.
+  router.post('/campaigns/:id/gate', campaignControlLimiter, smallJson, (req, res) => {
+    const c = campaignOf(req, res, true);
+    if (!c) return;
+    const body = req.body || {};
+    if (body.milestone !== undefined && typeof body.milestone !== 'string') {
+      return res.status(400).json({ error: 'invalid_milestone' });
+    }
+    const out = campaigns.runGate(c.id, { milestone: body.milestone }, { channel: 'gateway:' + clientLabelFor(req, body) });
+    if (!out.ok) return sendCampaignFailure(res, out);
+    res.status(202).json({ run: out.run });
   });
 
   // GET /v1/search — merged disk + memory hits (chronological).
@@ -1249,6 +1922,8 @@ function mapErrorStatus(code) {
     case 'invalid_cwd':
     case 'invalid_prompt':
     case 'invalid_client':
+    case 'invalid_title':
+    case 'invalid_model':
     case 'prompt_too_long':
     case 'cwd_must_be_absolute':
     case 'cwd_does_not_exist':

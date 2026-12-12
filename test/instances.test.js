@@ -172,6 +172,46 @@ describe('InstanceManager', () => {
     });
   });
 
+  describe('firstPrompt', () => {
+    it('a session polpo started takes the first prompt it receives', () => {
+      mgr.register({ id: 'f1', name: 'client header test', source: 'gateway:my-pa' });
+      assert.equal(mgr.get('f1').firstPrompt, null);
+      mgr.addMessage('f1', { role: 'system', content: '{"subtype":"init"}', contentType: 'json' });
+      mgr.addMessage('f1', { role: 'user', content: '  Reply with just READY  ', source: 'gateway:my-pa' });
+      mgr.addMessage('f1', { role: 'assistant', content: 'READY', contentType: 'text' });
+      mgr.addMessage('f1', { role: 'user', content: 'and now the tests', source: 'gateway:my-pa' });
+      assert.equal(mgr.get('f1').firstPrompt, 'Reply with just READY');
+      assert.equal(mgr.getAll().find((i) => i.id === 'f1').firstPrompt, 'Reply with just READY');
+    });
+
+    it('keeps the one it was registered with', () => {
+      mgr.register({ id: 'f2', firstPrompt: 'fix the auth bug' });
+      mgr.addMessage('f2', { role: 'user', content: 'something else' });
+      assert.equal(mgr.get('f2').firstPrompt, 'fix the auth bug');
+    });
+
+    it('is only the driver\'s prompt: never the agent\'s words, polpo\'s notes, another agent\'s message, polpo\'s framing of one, an image or blank', () => {
+      mgr.register({ id: 'f3' });
+      mgr.addMessage('f3', { role: 'user', content: 'deploy finished', source: 'message', from: 'avatar:x@example.com' });
+      mgr.addMessage('f3', { role: 'user', content: 'polpo relays a message\n<<polpo-message 0123456789abcdef from="avatar:x@example.com">>\nx\n<<end polpo-message 0123456789abcdef>>', source: 'jsonl' });
+      mgr.addMessage('f3', { role: 'user', content: 'data:image/png;base64,AAAA', contentType: 'image' });
+      mgr.addMessage('f3', { role: 'user', content: '   ' });
+      mgr.addMessage('f3', { role: 'tool', content: 'ok', contentType: 'tool_result' });
+      mgr.addMessage('f3', { role: 'assistant', content: 'Hello, ready when you are.', contentType: 'text' });
+      mgr.addMessage('f3', { role: 'system', content: 'Message from x is waiting for you.', source: 'polpo' });
+      mgr.addMessage('f3', { role: 'user', content: { text: 'not a string' } });
+      assert.equal(mgr.get('f3').firstPrompt, null);
+      mgr.addMessage('f3', { role: 'user', content: 'run the tests' });
+      assert.equal(mgr.get('f3').firstPrompt, 'run the tests');
+    });
+
+    it('keeps at most 500 characters', () => {
+      mgr.register({ id: 'f4' });
+      mgr.addMessage('f4', { role: 'user', content: 'x'.repeat(5000) });
+      assert.equal(mgr.get('f4').firstPrompt.length, 500);
+    });
+  });
+
   describe('getConversation', () => {
     it('returns last N messages', () => {
       mgr.register({ id: 'gc' });
@@ -185,6 +225,21 @@ describe('InstanceManager', () => {
 
     it('returns empty array for unknown id', () => {
       assert.deepEqual(mgr.getConversation('nope'), []);
+    });
+  });
+
+  describe('title', () => {
+    it('is set, announced, listed, and cleared', () => {
+      mgr.register({ id: 't1', name: 'Gateway: my-pa' });
+      assert.equal(mgr.get('t1').title, null);
+      const events = [];
+      mgr.on('instance:title', (e) => events.push(e));
+      mgr.setTitle('t1', 'Catalogue sweep');
+      assert.deepEqual(events, [{ id: 't1', title: 'Catalogue sweep' }]);
+      assert.equal(mgr.getAll().find((i) => i.id === 't1').title, 'Catalogue sweep');
+      mgr.setTitle('t1', '');
+      assert.equal(mgr.get('t1').title, null);
+      mgr.setTitle('nope', 'x');
     });
   });
 
@@ -342,5 +397,30 @@ describe('InstanceManager: internal instances', () => {
   it('does not count internal instances in an empty listing', () => {
     mgr.register({ id: 'r1', name: 'Mind reasoner', source: 'mind-reasoner' });
     assert.deepEqual(mgr.getAll(), []);
+  });
+});
+
+describe('InstanceManager.updateStatus background work', () => {
+  function withEvents() {
+    const im = new InstanceManager();
+    const events = [];
+    im.on('instance:status', (e) => events.push(e));
+    im.register({ id: 'a1', name: 'Task' });
+    return { im, events };
+  }
+
+  it('puts the count of background tasks on the status event', () => {
+    const { im, events } = withEvents();
+    im.updateStatus('a1', 'idle', { backgroundTasks: 2 });
+    assert.equal(events.pop().backgroundTasks, 2);
+  });
+
+  it('leaves it out when there is none, or it is not a count', () => {
+    const { im, events } = withEvents();
+    im.updateStatus('a1', 'idle', { backgroundTasks: 0 });
+    im.updateStatus('a1', 'idle', { backgroundTasks: -1 });
+    im.updateStatus('a1', 'idle', { backgroundTasks: 1.5 });
+    im.updateStatus('a1', 'idle', { backgroundTasks: '3' });
+    for (const e of events) assert.equal('backgroundTasks' in e, false);
   });
 });
