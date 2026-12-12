@@ -612,14 +612,26 @@ When you return to your terminal, run `claude --continue` (Claude) or start a ne
 
 ### Approval Mode
 
-To enable phone-based tool approval for hook instances, set `POLPO_APPROVE=1`:
+To enable phone-based tool approval for hook instances, set `POLPO_APPROVE=1` in the PreToolUse command (`polpo hooks` prints this entry with your paths):
 
 ```json
 {
-  "matcher": "",
-  "command": "POLPO_APPROVE=1 node /path/to/polpo/src/hooks/pre-tool-use.js"
+  "hooks": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "POLPO_APPROVE=1 node /path/to/polpo/src/hooks/pre-tool-use.js"
+          }
+        ]
+      }
+    ]
+  }
 }
 ```
+
+A rejection from your phone denies the tool call (`permissionDecision: "deny"`).
 
 ## File Attachments
 
@@ -800,7 +812,7 @@ Connect to `ws://<host>:<port>?role=agent&instanceId=<id>` as an agent, sending 
 | `POLPO_GATEWAY_BROWSER` | off | `1` lets a caller start browser sessions in your Chrome (needs the two above) |
 | `POLPO_GATEWAY_MESSAGES` | off | `1` lets a caller send messages to live sessions, held until you let them through at the dashboard |
 | `POLPO_GATEWAY_MESSAGE_SENDERS` | empty | Sender principals whose messages skip the hold, or `*` for every sender (the name is a claim: anyone with the key can give it) |
-| `POLPO_GATEWAY_MESSAGES_DESK` | off | `1` also delivers messages to Claude sessions open in VSCode or a terminal, through the Stop hook `polpo hooks` prints |
+| `POLPO_GATEWAY_MESSAGES_DESK` | off | `1` also delivers messages to Claude sessions open in VSCode or a terminal, through the SessionStart and Stop hooks `polpo hooks` prints |
 | `POLPO_GATEWAY_MESSAGE_TTL_MINUTES` | `60` | Minutes a message may wait before it expires |
 | `POLPO_BROWSER_SITES_FILE` | `~/.config/polpo/browser-sites.json` | Per-site commit levels (`free`, `plan`, `every-commit`) and the browser tools you unlock; mode 0600 |
 | `POLPO_BROWSER_GRANT_MAX_MINUTES` | `15` | Longest grant a browser plan can get (1 to 60) |

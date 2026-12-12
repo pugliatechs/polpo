@@ -600,70 +600,17 @@ function runBridge() {
 }
 
 function printHooks() {
-  const path = require('path');
-  const polpoDir = path.resolve(__dirname, '..');
-  const hooksDir = path.join(polpoDir, 'src', 'hooks');
-
-  const config = {
-    hooks: {
-      PreToolUse: [
-        {
-          matcher: '',
-          command: `node ${path.join(hooksDir, 'pre-tool-use.js')}`,
-        },
-      ],
-      PostToolUse: [
-        {
-          matcher: '',
-          command: `node ${path.join(hooksDir, 'post-tool-use.js')}`,
-        },
-      ],
-      Notification: [
-        {
-          matcher: '',
-          command: `node ${path.join(hooksDir, 'notification.js')}`,
-        },
-      ],
-      UserPromptSubmit: [
-        {
-          matcher: '',
-          command: `node ${path.join(hooksDir, 'user-prompt-submit.js')}`,
-        },
-      ],
-    },
-  };
+  const { monitorHooks, deskInboxHook } = require('../src/hooks/config');
 
   console.log('\n  Add this to your Claude Code settings.json (~/.claude/settings.json):\n');
-  console.log(JSON.stringify(config, null, 2));
-  console.log('\n  Or for phone-based approval mode, set POLPO_APPROVE=1 in the PreToolUse command:');
-  console.log(`  "command": "POLPO_APPROVE=1 node ${path.join(hooksDir, 'pre-tool-use.js')}"\n`);
+  console.log(JSON.stringify(monitorHooks(), null, 2));
+  console.log('\n  For phone-based approval, use this PreToolUse hook instead (POLPO_APPROVE=1 waits for your answer):\n');
+  console.log(JSON.stringify({ hooks: { PreToolUse: monitorHooks(undefined, { approve: true }).hooks.PreToolUse } }, null, 2));
 
-  console.log('  To let messages from other agents reach the Claude sessions you run in VSCode or a terminal');
+  console.log('\n  To let messages from other agents reach the Claude sessions you run in VSCode or a terminal');
   console.log('  (POLPO_GATEWAY_MESSAGES=1 and POLPO_GATEWAY_MESSAGES_DESK=1), add these SessionStart and Stop hooks as well:\n');
-  console.log(JSON.stringify(deskInboxHook(hooksDir), null, 2));
+  console.log(JSON.stringify(deskInboxHook(), null, 2));
   console.log('\n  It waits in the background when a session opens and after each turn, and wakes the session when polpo hands it a message.\n');
-}
-
-/** The hooks that deliver messages to desk sessions (src/hooks/desk-inbox.sh). */
-function deskInboxHook(hooksDir) {
-  const path = require('path');
-  const entry = () => [
-    {
-      hooks: [
-        {
-          type: 'command',
-          command: path.join(hooksDir, 'desk-inbox.sh'),
-          asyncRewake: true,
-          // The script stops waiting at 3500 s, under this limit.
-          timeout: 3600,
-        },
-      ],
-    },
-  ];
-  // Stop: after each turn. SessionStart: as soon as a session opens or is
-  // resumed, so a reloaded VSCode window takes messages before its next
-  // turn.
-  return { hooks: { SessionStart: entry(), Stop: entry() } };
 }
 
 // ---- `polpo profile` ----

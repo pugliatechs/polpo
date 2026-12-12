@@ -987,7 +987,7 @@ The full reference for the response shape, scoring heuristics, and privacy model
 | `POLPO_GATEWAY_BROWSER` | off | `1` lets a caller start browser sessions in your Chrome (needs `POLPO_GATEWAY_SESSION_CONTROL=1` and `POLPO_GATEWAY_APPROVALS=1`) |
 | `POLPO_GATEWAY_MESSAGES` | off | `1` lets callers send messages to live sessions; each waits until you let it through at the dashboard |
 | `POLPO_GATEWAY_MESSAGE_SENDERS` | empty | Comma list of sender principals whose messages skip the hold, or `*` for every sender; anyone with the gateway key can claim these names. A malformed entry stops polpo |
-| `POLPO_GATEWAY_MESSAGES_DESK` | off | `1` also delivers messages to Claude sessions open in VSCode or a terminal, through the Stop hook `polpo hooks` prints (needs `POLPO_GATEWAY_MESSAGES=1`) |
+| `POLPO_GATEWAY_MESSAGES_DESK` | off | `1` also delivers messages to Claude sessions open in VSCode or a terminal, through the SessionStart and Stop hooks `polpo hooks` prints (needs `POLPO_GATEWAY_MESSAGES=1`) |
 | `POLPO_GATEWAY_MESSAGE_TTL_MINUTES` | 60 | Minutes a message may wait before it expires, 1 to 1440; another value stops polpo |
 | `POLPO_BROWSER_SITES_FILE` | `~/.config/polpo/browser-sites.json` | Per-site commit levels and the tools you unlock; mode 0600, a bad file stops polpo |
 | `POLPO_BROWSER_GRANT_MAX_MINUTES` | 15 | Longest grant a browser plan can get, 1 to 60 |

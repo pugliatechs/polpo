@@ -7,12 +7,13 @@
  * Reports tool completion and result summary to the bridge.
  *
  * Stdin format (from Claude Code):
- *   { "tool_name": "Bash", "tool_input": {...}, "tool_output": "..." }
+ *   { "tool_name": "Bash", "tool_input": {...}, "tool_response": {...} }
  *
  * This hook is fire-and-forget — it never blocks.
  */
 
 const { ensureBridge, send, readStdin } = require('./client');
+const { toolResultText } = require('./protocol');
 
 (async () => {
   try {
@@ -23,7 +24,7 @@ const { ensureBridge, send, readStdin } = require('./client');
 
     const toolName = hookData.tool_name;
     const toolInput = hookData.tool_input || {};
-    const toolOutput = hookData.tool_output;
+    const toolOutput = toolResultText(hookData);
     const sessionId = hookData.session_id || null;
     const transcriptPath = hookData.transcript_path || null;
 
@@ -33,7 +34,7 @@ const { ensureBridge, send, readStdin } = require('./client');
     if (toolName === 'Bash' || toolName === 'bash') {
       const cmd = toolInput.command || '';
       const shortCmd = cmd.length > 80 ? cmd.slice(0, 80) + '...' : cmd;
-      if (typeof toolOutput === 'string' && toolOutput.length > 0) {
+      if (toolOutput.length > 0) {
         const lines = toolOutput.split('\n');
         const shortOutput =
           lines.length > 3

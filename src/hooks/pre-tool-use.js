@@ -9,7 +9,8 @@
  * Two modes:
  *   - Monitor (default): reports tool use to the phone, exits immediately.
  *   - Approval (POLPO_APPROVE=1): blocks until the phone user approves/rejects.
- *     Outputs {"decision":"block","reason":"..."} to stdout if rejected.
+ *     If rejected, prints a PreToolUse decision that denies the tool:
+ *     {"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny",...}}
  *
  * Stdin format (from Claude Code):
  *   { "tool_name": "Bash", "tool_input": { "command": "..." }, ... }
@@ -19,6 +20,7 @@
  */
 
 const { ensureBridge, send, request, readStdin } = require('./client');
+const { denyDecision } = require('./protocol');
 const crypto = require('crypto');
 
 const APPROVAL_MODE = process.env.POLPO_APPROVE === '1';
@@ -83,9 +85,7 @@ const APPROVAL_TIMEOUT = parseInt(process.env.POLPO_TIMEOUT) || 5 * 60 * 1000;
 
       if (response.decision === 'block') {
         // Output rejection so Claude Code blocks the tool
-        process.stdout.write(
-          JSON.stringify({ decision: 'block', reason: 'Rejected via Polpo' }) + '\n'
-        );
+        process.stdout.write(JSON.stringify(denyDecision('Rejected via Polpo')) + '\n');
       }
       // 'allow' or anything else → exit cleanly, tool proceeds
     } else {
