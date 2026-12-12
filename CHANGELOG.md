@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.3.0](https://github.com/pugliatechs/polpo/compare/v1.2.5...v1.3.0) (2026-12-12)
+
+
+### Features
+
+* **campaigns:** keep the agent working between decisions, with verdicts and budgets ([385acaa](https://github.com/pugliatechs/polpo/commit/385acaaa30f0136da22a53abc5e99822e6aaf0e0))
+* **gateway:** deliver messages to desk sessions through a Stop hook ([303ae55](https://github.com/pugliatechs/polpo/commit/303ae5508df86e3d7d2eb4293c8500b2cf808721))
+* **gateway:** messages from other agents into live sessions ([8ee7f5f](https://github.com/pugliatechs/polpo/commit/8ee7f5ff2d69416e549809f008e853325a2d9581))
+* **gateway:** start sessions from the gateway, and let them work in the operator's Chrome under polpo's guard ([dfc8c58](https://github.com/pugliatechs/polpo/commit/dfc8c58f82ecb9e14dc2bca4df5b46b37e9dd5e9))
+* **gateway:** the reply to a message, in its status and as a stream ([e5dd9a7](https://github.com/pugliatechs/polpo/commit/e5dd9a756c17905ec5aee35c26ff2239fcf76524))
+
+
+### Bug Fixes
+
+* **agents:** agents and gates no longer inherit the session that started polpo ([968a09f](https://github.com/pugliatechs/polpo/commit/968a09ff3bf64bb8c6fe437d86179fc9a5313a3b))
+* **campaigns:** isolated sessions refuse messages from other sessions ([30be7a6](https://github.com/pugliatechs/polpo/commit/30be7a65ee2a35dbd554c0aa56f072dc38826bc9))
+* **campaigns:** run without the desk's settings or auto mode, and gate the write-back ([343c469](https://github.com/pugliatechs/polpo/commit/343c4695fddd489311e18d6761422cabe31d2025))
+* **gateway:** desk delivery fails closed on an unknown mode, and the hook checks polpo is alive ([add68ce](https://github.com/pugliatechs/polpo/commit/add68ce17de1eb316c5342a5495962e421106651))
+* **gateway:** desk sessions take messages on open or resume and stay listed while a hook waits ([f4fd5ed](https://github.com/pugliatechs/polpo/commit/f4fd5ed3f6479d51de630cb755947129e7216032))
+* **hooks:** keep the hook bridge's socket, state and log in a private directory ([6df52c1](https://github.com/pugliatechs/polpo/commit/6df52c13690b5a7d1af861b6f8509e88a4a5ef8b))
+* **hooks:** polpo hooks prints settings Claude Code reads, and the hooks follow its current input and output ([25e3d03](https://github.com/pugliatechs/polpo/commit/25e3d03f74beef7a4bc7dac386682f60dadc44c2))
+* **sessions:** a session polpo starts takes its first prompt as firstPrompt ([02410de](https://github.com/pugliatechs/polpo/commit/02410dec73ab9047e14cf37ee72bd764a3eb5d61))
+
 ## [1.2.5](https://github.com/pugliatechs/polpo/compare/v1.2.4...v1.2.5) (2026-11-17)
 
 
