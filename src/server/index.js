@@ -370,14 +370,16 @@ function createServer(options = {}) {
   let sessionMessages = null;
   if (process.env.POLPO_GATEWAY_MESSAGES === '1') {
     if (options.gateway) {
-      const { SessionMessages, parseAutoDeliverSenders, parseTtlMinutes, ANY_SENDER } = require('./session-messages');
+      const { SessionMessages, parseAutoDeliverSenders, parseHoldSenders, parseTtlMinutes, ANY_SENDER } = require('./session-messages');
       const autoDeliverSenders = parseAutoDeliverSenders(process.env.POLPO_GATEWAY_MESSAGE_SENDERS);
+      const holdSenders = parseHoldSenders(process.env.POLPO_GATEWAY_MESSAGE_HOLD_SENDERS);
       const desk = process.env.POLPO_GATEWAY_MESSAGES_DESK === '1';
       sessionMessages = new SessionMessages({
         instanceManager,
         sessionController,
         browserGuard,
         autoDeliverSenders,
+        holdSenders,
         desk,
         ttlMinutes: parseTtlMinutes(process.env.POLPO_GATEWAY_MESSAGE_TTL_MINUTES),
       });
@@ -390,6 +392,15 @@ function createServer(options = {}) {
           log.warn(`Messages that name these senders reach the agent without your review: ${[...autoDeliverSenders].join(', ')}. `
             + 'The name is a claim: anyone with the gateway key can give it.');
         }
+      }
+      if (holdSenders.size) {
+        log.warn(`Messages that name these senders always wait for you, whatever the senders list says: ${[...holdSenders].join(', ')}. `
+          + 'The name is a claim: a sender that gives another name is not held by it.');
+      }
+      // The secret itself is set after this (bin/polpo.js); the mode says
+      // whether there will be one.
+      if (!authState.enabled || authState.mode !== 'paranoid') {
+        log.warn('Approving a message as your own instruction needs an authenticator code (--auth paranoid); without it you can only let messages through or turn them down.');
       }
       if (desk) {
         log.warn('Messages also reach Claude sessions open in VSCode or a terminal, through their inbox hook (POLPO_GATEWAY_MESSAGES_DESK=1). '
@@ -560,7 +571,7 @@ function createServer(options = {}) {
     sessionMessages.on('held', (m) => {
       wss.broadcastToDashboards({ type: 'session_message:held', message: m });
       pushManager.sendToAll('Message from ' + m.from, String(m.text).split('\n')[0].slice(0, 180),
-        'message-' + m.messageId).catch(() => {});
+        'message-' + m.messageId, '/#message=' + m.messageId).catch(() => {});
     });
     sessionMessages.on('update', (m) => wss.broadcastToDashboards({ type: 'session_message:update', message: m }));
   }

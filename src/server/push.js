@@ -84,7 +84,14 @@ class PushManager {
     return false;
   }
 
-  async sendToAll(title, body, tag) {
+  /**
+   * @param {string} title
+   * @param {string} body
+   * @param {string} [tag]
+   * @param {string} [url] - where tapping the notification leads: a path
+   *   on this polpo (starting with one /), nothing else
+   */
+  async sendToAll(title, body, tag, url) {
     if (!this.webpush || this.subscriptions.length === 0) return;
 
     // Rate limit: 1 push per tag per 5 seconds
@@ -99,6 +106,7 @@ class PushManager {
       title: String(title || '').slice(0, 80),
       body: String(body || '').slice(0, 100),
       tag: tag || undefined,
+      url: typeof url === 'string' && /^\/(?!\/)[\w\-./#=?&]*$/.test(url) ? url.slice(0, 200) : undefined,
     });
 
     const stale = [];

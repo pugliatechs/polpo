@@ -1708,13 +1708,17 @@
     // polpo framed, recognised by relayedSenders().
     var senderHtml = '';
     var senders = null;
-    if (m.role === 'user' && m.source === 'message') senders = [{ from: m.from, for: m.for }];
-    else if (m.role === 'user' && !m.source) senders = relayedSenders(m.content, deliveredFrames);
+    if (m.role === 'user' && m.source === 'message') {
+      senders = [{ from: m.from, for: m.for, endorsed: m.endorsed === true, decidedOn: m.decidedOn, decidedAt: m.decidedAt }];
+    } else if (m.role === 'user' && !m.source) {
+      senders = relayedSenders(m.content, deliveredFrames);
+    }
     if (senders && senders.length) {
       cls += ' from-agent';
-      senderHtml = '<div class="msg-sender">' + senders.map(function (s) {
-        return 'From ' + escapeHtml(String(s.from || 'another agent')) + (s.for ? ' for ' + escapeHtml(String(s.for)) : '');
-      }).join('<br>') + '</div>';
+      // Every block approved as your instruction: the bubble says so. One
+      // that was only let through, or that polpo has no record of, does not.
+      if (senders.every(function (s) { return s.endorsed; })) cls += ' endorsed';
+      senderHtml = '<div class="msg-sender">' + senders.map(senderLabel).join('<br>') + '</div>';
     }
     // Optimistic-render flags. The DOM exposes data-client-msg-id so
     // the confirmation handler can find the bubble for in-place state
@@ -1801,13 +1805,32 @@
    * (src/server/session-messages.js), or null when it is not one. Text
    * can look like a frame (a prompt you or a gateway caller typed), so
    * each block's marker must be one polpo delivered (`delivered`: marker
-   * -> { from, for } from the server), and the sender shown is polpo's
-   * record of it, not the header's. Only the header that opens each block
-   * is read, and each block is skipped up to its own end marker.
+   * -> { from, for, endorsed, decidedOn, decidedAt } from the server), and
+   * the sender shown is polpo's record of it, not the header's. Only the
+   * header that opens each block is read, and each block is skipped up to
+   * its own end marker.
+   *
+   * A desk session (VSCode or a terminal) gets the frame through its inbox
+   * hook, so its transcript holds it inside Claude Code's hook note. That
+   * note is never your prompt: when polpo no longer knows its markers (it
+   * restarted since), the blocks come back as { unknown: true }.
    */
+  function senderLabel(s) {
+    if (s.unknown) return 'Relayed by polpo from another agent (polpo no longer has its record: it restarted since)';
+    var who = 'From ' + escapeHtml(String(s.from || 'another agent')) + (s.for ? ' for ' + escapeHtml(String(s.for)) : '');
+    if (!s.endorsed) return who;
+    var when = s.decidedAt ? new Date(s.decidedAt).toLocaleString() : '';
+    return who + ' &middot; approved by you as your instruction' + (when ? ' (' + escapeHtml(when) + ')' : '');
+  }
+
   function relayedSenders(content, delivered) {
-    if (!delivered || typeof delivered.get !== 'function') return null;
-    if (typeof content !== 'string' || content.indexOf('polpo relays ') !== 0) return null;
+    if (typeof content !== 'string') return null;
+    var wrapper = /^<task-notification>\n<summary>[A-Za-z]+ hook feedback<\/summary>\n<\/task-notification>\n<system-reminder>\n[A-Za-z]+ hook blocking error from command "[^"\n]{1,200}": (?=polpo relays )/.exec(content);
+    var inHookNote = !!wrapper;
+    if (inHookNote) content = content.slice(wrapper[0].length);
+    if (content.indexOf('polpo relays ') !== 0) return null;
+    var known = delivered && typeof delivered.get === 'function' ? delivered : null;
+    if (!known && !inHookNote) return null;
     var head = /<<polpo-message ([0-9a-f]{16}) from="([a-z]+:[a-z0-9._-]+@[a-z0-9.-]+)"(?: for="([a-z]+:[a-z0-9._-]+@[a-z0-9.-]+)")? via="[^"\n]*"[^\n]*>>\n/g;
     var out = [];
     var pos = 0;
@@ -1817,9 +1840,16 @@
       if (m.index < pos) continue;
       var end = content.indexOf('\n<<end polpo-message ' + m[1] + '>>', head.lastIndex);
       if (end < 0) break;
-      var known = delivered.get(m[1]);
-      if (!known) return null;
-      out.push({ from: known.from, for: known.for || null });
+      var rec = known ? known.get(m[1]) : null;
+      if (rec) {
+        var who = { from: rec.from, for: rec.for || null };
+        if (rec.endorsed === true) { who.endorsed = true; who.decidedOn = rec.decidedOn || null; who.decidedAt = rec.decidedAt || null; }
+        out.push(who);
+      } else if (inHookNote) {
+        out.push({ unknown: true });
+      } else {
+        return null;
+      }
       pos = end;
       head.lastIndex = end;
     }
@@ -3400,12 +3430,17 @@
   var $messageSection = document.getElementById('message-section');
   var $messageList = document.getElementById('message-list');
 
+  var messagesLoaded = false;
+
   function loadHeldMessages() {
     authFetch('/api/messages').then(function (r) { return r.json(); }).then(function (data) {
+      messagesLoaded = true;
       heldMessages.clear();
       (data.messages || []).forEach(function (m) { heldMessages.set(m.messageId, m); });
       deliveredFrames.clear();
-      (data.delivered || []).forEach(function (f) { deliveredFrames.set(f.marker, { from: f.from, for: f.for }); });
+      (data.delivered || []).forEach(function (f) {
+        deliveredFrames.set(f.marker, { from: f.from, for: f.for, endorsed: f.endorsed === true, decidedOn: f.decidedOn, decidedAt: f.decidedAt });
+      });
       renderHeldMessages();
       if (activeInstanceId) renderDetail();
     }).catch(function () {});
@@ -3418,16 +3453,31 @@
       return '<button class="btn ' + cls + '" data-message-id="' + escapeAttr(m.messageId) +
         '" data-answer="' + answer + '">' + label + '</button>';
     };
-    return '<div class="campaign-card"><div class="campaign-head"><strong>' + escapeHtml(m.from) + '</strong>' +
+    return '<div class="campaign-card held-message" id="held-' + escapeAttr(m.messageId) + '"><div class="campaign-head"><strong>' + escapeHtml(m.from) + '</strong>' +
       (m.for ? '<span class="campaign-status">for ' + escapeHtml(m.for) + '</span>' : '') + '</div>' +
       '<div class="campaign-line">To <strong>' + escapeHtml(String(session).slice(0, 80)) + '</strong>, via gateway:' +
       escapeHtml(m.client) + '. The sender\'s name is a claim polpo has not verified.</div>' +
       '<div class="campaign-decision"><pre>' + escapeHtml(m.text) + '</pre><div class="campaign-actions">' +
-      button('accept', 'Let it through', 'btn-approve') + button('reject', 'Turn it down', 'btn-reject') +
-      '</div></div></div>';
+      button('accept', 'Let it through', 'btn-approve') +
+      button('endorse', 'Approve as my instruction', 'btn-endorse') +
+      button('reject', 'Turn it down', 'btn-reject') +
+      '</div>' +
+      '<form class="endorse-form hidden" data-endorse-for="' + escapeAttr(m.messageId) + '">' +
+      '<div class="campaign-line">The agent will act on the text above as if you had typed it. ' +
+      'Anything in it about what you said elsewhere stays the sender\'s claim.</div>' +
+      '<input class="endorse-code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" ' +
+      'placeholder="Code from your authenticator app" aria-label="Authenticator code" required>' +
+      '<div class="campaign-actions"><button type="submit" class="btn btn-endorse">Approve this text</button>' +
+      '<button type="button" class="btn btn-reject" data-endorse-cancel="1">Cancel</button></div>' +
+      '<div class="endorse-error hidden" role="alert"></div>' +
+      '</form></div></div>';
   }
 
   function renderHeldMessages() {
+    // A code being typed survives a re-render (another message arriving).
+    var typing = null;
+    var openForm = $messageList.querySelector('.endorse-form:not(.hidden)');
+    if (openForm) typing = { id: openForm.getAttribute('data-endorse-for'), code: openForm.elements.code.value };
     if (!heldMessages.size) {
       $messageSection.classList.add('hidden');
       $messageList.innerHTML = '';
@@ -3435,24 +3485,103 @@
     }
     $messageSection.classList.remove('hidden');
     $messageList.innerHTML = Array.from(heldMessages.values()).map(heldMessageHtml).join('');
+    if (typing && heldMessages.has(typing.id)) {
+      var form = $messageList.querySelector('[data-endorse-for="' + typing.id + '"]');
+      if (form) { form.classList.remove('hidden'); form.elements.code.value = typing.code; }
+    }
+    if (pendingOpenMessage) openHeldMessage(pendingOpenMessage);
   }
 
-  $messageList.addEventListener('click', function (e) {
-    var el = e.target.closest('[data-message-id]');
-    if (!el) return;
-    var id = el.getAttribute('data-message-id');
-    authFetch('/api/messages/' + encodeURIComponent(id), {
+  function answerMessage(id, payload) {
+    return authFetch('/api/messages/' + encodeURIComponent(id), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ answer: el.getAttribute('data-answer') }),
+      body: JSON.stringify(payload),
     }).then(function (r) {
       return r.json().then(function (data) {
-        if (!r.ok) throw new Error(data.message || data.error || ('HTTP ' + r.status));
+        if (!r.ok) {
+          var err = new Error(data.message || data.error || ('HTTP ' + r.status));
+          err.code = data.error;
+          throw err;
+        }
         heldMessages.delete(id);
         renderHeldMessages();
       });
-    }).catch(function (err) { alert('Message: ' + err.message); loadHeldMessages(); });
+    });
+  }
+
+  $messageList.addEventListener('click', function (e) {
+    var cancel = e.target.closest('[data-endorse-cancel]');
+    if (cancel) {
+      cancel.closest('.endorse-form').classList.add('hidden');
+      return;
+    }
+    var el = e.target.closest('[data-message-id]');
+    if (!el) return;
+    var id = el.getAttribute('data-message-id');
+    var answer = el.getAttribute('data-answer');
+    if (answer === 'endorse') {
+      // Your own instruction: confirmed with a code from your
+      // authenticator app, bound to the exact text shown above.
+      var form = $messageList.querySelector('[data-endorse-for="' + id + '"]');
+      if (form) {
+        form.classList.remove('hidden');
+        form.elements.code.focus();
+      }
+      return;
+    }
+    answerMessage(id, { answer: answer }).catch(function (err) { alert('Message: ' + err.message); loadHeldMessages(); });
   });
+
+  $messageList.addEventListener('submit', function (e) {
+    var form = e.target.closest('.endorse-form');
+    if (!form) return;
+    e.preventDefault();
+    var id = form.getAttribute('data-endorse-for');
+    var m = heldMessages.get(id);
+    var errorEl = form.querySelector('.endorse-error');
+    if (!m) return;
+    var code = String(form.elements.code.value || '').trim();
+    answerMessage(id, { answer: 'endorse', code: code, textSha256: m.textSha256 }).catch(function (err) {
+      errorEl.textContent = err.message;
+      errorEl.classList.remove('hidden');
+      form.elements.code.value = '';
+      // The text changed or the message is gone: show what is there now.
+      if (err.code === 'text_changed' || err.code === 'message_not_held' || err.code === 'message_not_found') loadHeldMessages();
+    });
+  });
+
+  // A notification about a message opens it here ('#message=<id>').
+  var pendingOpenMessage = null;
+
+  function openHeldMessage(id) {
+    if (!/^msg_[0-9a-f]{16}$/.test(id)) return;
+    var card = document.getElementById('held-' + id);
+    if (!card) {
+      // Not loaded yet: opened once the list arrives.
+      pendingOpenMessage = heldMessages.size || !messagesLoaded ? id : null;
+      return;
+    }
+    pendingOpenMessage = null;
+    if (!isDesktop() && activeInstanceId) closeDetail();
+    card.scrollIntoView({ block: 'center' });
+    card.classList.add('held-message-focus');
+    setTimeout(function () { card.classList.remove('held-message-focus'); }, 2500);
+  }
+
+  function openFromLocation(url) {
+    var hash = String(url || '').split('#')[1] || '';
+    var m = /^message=(msg_[0-9a-f]{16})$/.exec(hash);
+    if (m) openHeldMessage(m[1]);
+  }
+
+  if (navigator.serviceWorker) {
+    navigator.serviceWorker.addEventListener('message', function (e) {
+      if (e.data && e.data.type === 'polpo:open') openFromLocation(e.data.url);
+    });
+  }
+  window.addEventListener('hashchange', function () { openFromLocation(location.href); });
+  openFromLocation(location.href);
 
   // ---- Campaigns (docs/campaigns.md) ----
   //
@@ -5694,7 +5823,7 @@
     authFetch('/api/push/vapid-key')
       .then(function (r) { return r.json(); })
       .then(function (data) {
-        if (!data.publicKey) throw new Error('No VAPID key');
+        if (!data.publicKey) throw new Error('this polpo cannot send push notifications (' + (data.error || 'no key') + ')');
         return navigator.serviceWorker.ready.then(function (reg) {
           var rawKey = atob(data.publicKey.replace(/-/g, '+').replace(/_/g, '/'));
           var keyArray = new Uint8Array(rawKey.length);
@@ -5709,16 +5838,22 @@
           body: JSON.stringify(subscription.toJSON()),
         });
       })
-      .then(function () {
+      .then(function (r) {
+        if (r && !r.ok) throw new Error('polpo refused the subscription (HTTP ' + r.status + ')');
         notificationsEnabled = true;
         localStorage.setItem('polpo_notifications', 'true');
         updateNotificationBell();
       })
-      .catch(function () {
-        // Push not available — fall back to basic notifications
+      .catch(function (err) {
+        // No push: notifications only while this page is open. Say so,
+        // rather than look subscribed when nothing reaches the phone.
         notificationsEnabled = true;
         localStorage.setItem('polpo_notifications', 'true');
         updateNotificationBell();
+        var why = !window.isSecureContext
+          ? 'this page is not on https. Open polpo through its tunnel link (https) on this device'
+          : (err && err.message) || 'the browser refused';
+        alert('Notifications will show only while this page is open: push to this device did not work, because ' + why + '.');
       });
   }
 

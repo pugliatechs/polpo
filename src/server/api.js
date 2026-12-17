@@ -9,6 +9,7 @@ const { createAgent } = require('../agent/agent-factory');
 const { SessionController } = require('./session-control');
 const { PendingApprovals, DEFAULT_HOLD_MS } = require('./approvals');
 const { MESSAGE_ID_RE } = require('./session-messages');
+const { EndorseGuard } = require('./endorse-guard');
 const { CHROME_PREFIX, GRANT_TOOL } = require('./browser-guard');
 const { readScreenshot } = require('./browser-screenshot');
 const { campaignErrorStatus } = require('../campaign');
@@ -112,6 +113,8 @@ const { normalizeTimestamp } = require('./normalize-timestamp');
  * @param {object} [extras.browserGuard] - BrowserGuard of browser sessions
  * @param {number} [extras.screenshotMaxBytes] - cap on a plan's screenshot
  * @param {object} [extras.sessionMessages] - SessionMessages (enables /api/messages)
+ * @param {object} [extras.endorseGuard] - EndorseGuard (who may approve a
+ *   message as the operator's instruction); a private one otherwise
  */
 // How long one inbox request of a desk session's hook waits (seconds).
 const INBOX_DEFAULT_WAIT_S = 50;
@@ -1427,6 +1430,8 @@ function createApiRouter(instanceManager, getAuthState, pushManager, outboxManag
   // Only here, behind the dashboard's login, are they let through: the
   // gateway caller that sent one never decides on it.
 
+  const endorseGuard = ext.endorseGuard || new EndorseGuard({ getAuthState });
+
   router.get('/messages', (req, res) => {
     if (!sessionMessages) return res.json({ enabled: false, messages: [], delivered: [] });
     res.json({ enabled: true, messages: sessionMessages.held(), delivered: sessionMessages.deliveredFrames() });
@@ -1482,12 +1487,27 @@ function createApiRouter(instanceManager, getAuthState, pushManager, outboxManag
     const id = String(req.params.messageId);
     if (!MESSAGE_ID_RE.test(id)) return res.status(400).json({ error: 'invalid_message_id' });
     const body = req.body || {};
-    const out = sessionMessages.decide(id, body.answer, 'dashboard');
+    let channel = 'dashboard';
+    let code = null;
+    if (body.answer === 'endorse') {
+      // Your own instruction: a fresh authenticator code, never a token.
+      code = endorseGuard.verify(req, body.code);
+      if (!code.ok) {
+        log.warn('Message ' + id + ': approval as the operator\'s instruction refused (' + code.error + ')');
+        return res.status(code.status).json({ error: code.error, message: code.message });
+      }
+      channel = code.channel;
+    }
+    const out = sessionMessages.decide(id, body.answer, channel, { textSha256: body.textSha256 });
+    // The code counts only for an approval that went through: one typed for
+    // a text that changed, or a message already answered, can be used again.
+    if (code && out.ok) endorseGuard.consume(code.step);
     if (!out.ok) {
       const status = out.error === 'message_not_found' ? 404 : out.error === 'invalid_answer' ? 400 : 409;
       return res.status(status).json({ error: out.error, message: out.message });
     }
-    log.info('Message ' + id + ' ' + (body.answer === 'accept' ? 'let through' : 'turned down') + ' at the dashboard');
+    const verb = body.answer === 'endorse' ? 'approved as the operator\'s instruction' : body.answer === 'accept' ? 'let through' : 'turned down';
+    log.info('Message ' + id + ' ' + verb + ' at the dashboard');
     res.json({ message: out.message });
   });
 

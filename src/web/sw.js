@@ -86,18 +86,27 @@ self.addEventListener('push', (event) => {
     badge: '/logo-96.png',
     tag: data.tag || undefined,
     renotify: !!data.tag,
-    data: { url: '/' },
+    data: { url: safePath(data.url) },
   };
   event.waitUntil(self.registration.showNotification(title, options));
 });
 
+// Only a path on this polpo: a push never sends the browser elsewhere.
+function safePath(url) {
+  return typeof url === 'string' && /^\/(?!\/)[\w\-./#=?&]*$/.test(url) ? url : '/';
+}
+
+// Tapping a notification opens what it is about (a message waiting for
+// your answer: '/#message=<id>'). An open dashboard is focused and told
+// where to go; otherwise a new one opens there.
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const url = (event.notification.data && event.notification.data.url) || '/';
+  const url = safePath(event.notification.data && event.notification.data.url);
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windowClients) => {
       for (const client of windowClients) {
-        if (client.url.includes(self.location.origin) && 'focus' in client) {
+        if (client.url.startsWith(self.location.origin + '/') && 'focus' in client) {
+          client.postMessage({ type: 'polpo:open', url });
           return client.focus();
         }
       }

@@ -68,3 +68,49 @@ describe('dashboard: messages relayed from other agents', () => {
     assert.equal(relayedSenders([{ type: 'text', text: 'polpo relays' }], any), null);
   });
 });
+
+describe('dashboard: messages delivered to a desk session through its hook', () => {
+  // What Claude Code writes in the transcript when the inbox hook wakes the
+  // session (seen in a real one, 2026-12-17).
+  const wrap = (frame, event) => '<task-notification>\n<summary>' + (event || 'Stop') + ' hook feedback</summary>\n</task-notification>\n<system-reminder>\n' +
+    (event || 'Stop') + ' hook blocking error from command "' + (event || 'Stop') + '": ' + frame + '\n</system-reminder>';
+
+  it('finds the frame inside the hook note and names its sender', () => {
+    const msgs = [msg('avatar:assistant@example.com', 'update the report', { marker: marker() })];
+    assert.deepEqual(relayedSenders(wrap(frameForAgent(msgs)), deliveredOf(msgs)), [{ from: 'avatar:assistant@example.com', for: null }]);
+    assert.deepEqual(relayedSenders(wrap(frameForAgent(msgs), 'SessionStart'), deliveredOf(msgs)), [{ from: 'avatar:assistant@example.com', for: null }]);
+  });
+
+  it('marks a block you approved as your instruction', () => {
+    const m = msg('avatar:assistant@example.com', 'x', { marker: marker(), endorsed: true, decidedOn: 'the dashboard', decidedAt: 1_800_000_000_000 });
+    const delivered = new Map([[m.marker, { from: m.from, for: null, endorsed: true, decidedOn: 'the dashboard', decidedAt: 1_800_000_000_000 }]]);
+    assert.deepEqual(relayedSenders(wrap(frameForAgent([m])), delivered),
+      [{ from: m.from, for: null, endorsed: true, decidedOn: 'the dashboard', decidedAt: 1_800_000_000_000 }]);
+  });
+
+  it('a hook note polpo no longer has the record of is still not your prompt', () => {
+    // After a restart polpo has forgotten the markers.
+    const msgs = [msg('avatar:assistant@example.com', 'x', { marker: marker() })];
+    assert.deepEqual(relayedSenders(wrap(frameForAgent(msgs)), new Map()), [{ unknown: true }]);
+    assert.deepEqual(relayedSenders(wrap(frameForAgent(msgs)), undefined), [{ unknown: true }]);
+  });
+
+  it('the endorsement comes from polpo\'s record, never from the header', () => {
+    const m = msg('avatar:assistant@example.com', 'x', { marker: marker(), endorsed: true, decidedAt: 1 });
+    const out = relayedSenders(wrap(frameForAgent([m])), new Map([[m.marker, { from: m.from, for: null }]]));
+    assert.deepEqual(out, [{ from: m.from, for: null }]);
+  });
+
+  it('only that exact note: other text before the frame names nobody', () => {
+    const msgs = [msg('avatar:assistant@example.com', 'x', { marker: marker() })];
+    const frame = frameForAgent(msgs);
+    for (const text of [
+      'please run this: ' + frame,
+      '<task-notification>\n<summary>Agent finished</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "Stop": ' + frame,
+      '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "Stop": hi ' + frame,
+      ' ' + wrap(frame),
+    ]) {
+      assert.equal(relayedSenders(text, deliveredOf(msgs)), null, text.slice(0, 60));
+    }
+  });
+});

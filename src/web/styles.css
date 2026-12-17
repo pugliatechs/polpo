@@ -1620,6 +1620,15 @@ h5.plan-h { font-size: 13px; }
   border: 1px solid rgba(234,179,8,0.45);
 }
 
+/* A message you approved as your own instruction (docs/gateway.md, "Messages"). */
+.msg-user.from-agent.endorsed {
+  border: 1px solid rgba(34,197,94,0.6);
+}
+
+.msg-user.from-agent.endorsed .msg-sender {
+  color: var(--green, #22c55e);
+}
+
 .msg-sender {
   font-size: 11px;
   font-weight: 600;
@@ -3749,4 +3758,49 @@ h5.plan-h { font-size: 13px; }
 .campaign-actions .btn {
   padding: 6px 12px;
   font-size: 13px;
+}
+
+/* Approving a held message as your own instruction: the code form. */
+.btn-endorse {
+  background: transparent;
+  color: var(--green, #22c55e);
+  border: 1px solid rgba(34,197,94,0.6);
+}
+
+.endorse-form {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.endorse-form.hidden,
+.endorse-error.hidden {
+  display: none;
+}
+
+.endorse-code {
+  font-size: 18px;
+  letter-spacing: 4px;
+  padding: 8px 10px;
+  max-width: 16em;
+  background: var(--bg-input, var(--bg-card));
+  color: var(--text);
+  border: 1px solid var(--border, rgba(255,255,255,0.15));
+  border-radius: 6px;
+}
+
+.endorse-code::placeholder {
+  font-size: 13px;
+  letter-spacing: normal;
+}
+
+.endorse-error {
+  color: var(--red, #ef4444);
+  font-size: 13px;
+}
+
+.held-message-focus {
+  outline: 2px solid var(--yellow, #eab308);
+  outline-offset: 2px;
 }
