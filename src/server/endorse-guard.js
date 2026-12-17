@@ -31,9 +31,14 @@ class EndorseGuard {
   constructor(opts) {
     this.getAuthState = opts.getAuthState;
     this.now = opts.now || Date.now;
-    // The newest code step used: an older or the same code never counts
-    // again, so a code seen once cannot endorse a second message.
+    // The newest code step used, by an approval or by the dashboard login:
+    // an older or the same code never counts again, so a code seen once
+    // cannot endorse a second message, nor one typed to log in.
     this.lastStep = -1;
+    // Codes that were right but whose approval did not go through (the text
+    // changed, the message was already answered), each tied to the message
+    // it was typed for: it can be used again for that message, never another.
+    this.typedFor = new Map();
     // Wrong codes, counted apart for requests with a dashboard login (the
     // phone, through the tunnel) and without one (this machine, through
     // --trust-localhost): a local program that types wrong codes can hold
@@ -48,9 +53,10 @@ class EndorseGuard {
    *
    * @param {object} req - the HTTP request
    * @param {*} code - the authenticator code the operator typed
+   * @param {string} messageId - the message it was typed for
    * @returns {{ok: true, channel: string, step: number} | {ok: false, status: number, error: string, message: string}}
    */
-  verify(req, code) {
+  verify(req, code, messageId) {
     if (req.headers && (req.headers.authorization || extractToken(req))) {
       return deny(403, 'endorse_needs_operator', 'Only the operator approves a message as their instruction, from the dashboard: a request with a token cannot.');
     }
@@ -70,7 +76,9 @@ class EndorseGuard {
       failures.push(now);
       return deny(401, 'invalid_code', 'That code is not valid. Type the current one from your authenticator app.');
     }
-    if (step <= this.lastStep) {
+    this._forgetOld(now);
+    const boundTo = this.typedFor.get(step);
+    if (step <= this.lastStep || (boundTo !== undefined && boundTo !== messageId)) {
       return deny(409, 'code_already_used', 'That code was already used. Wait for the next one in your authenticator app.');
     }
     return { ok: true, channel: channelOf(req), step };
@@ -79,6 +87,23 @@ class EndorseGuard {
   /** The code of `step` counted: it, and every older one, never again. */
   consume(step) {
     if (Number.isInteger(step) && step > this.lastStep) this.lastStep = step;
+    for (const s of this.typedFor.keys()) if (s <= this.lastStep) this.typedFor.delete(s);
+  }
+
+  /**
+   * A right code whose approval did not go through: it stays good for
+   * `messageId` only, so a retry needs no new code and the code cannot
+   * be turned to another message.
+   */
+  bind(step, messageId) {
+    if (!Number.isInteger(step) || step <= this.lastStep || typeof messageId !== 'string') return;
+    if (!this.typedFor.has(step)) this.typedFor.set(step, messageId);
+  }
+
+  /** Steps outside every window can never match again. */
+  _forgetOld(now) {
+    const oldest = Math.floor(now / 30_000) - WINDOW_STEPS;
+    for (const s of this.typedFor.keys()) if (s < oldest) this.typedFor.delete(s);
   }
 
   _matchStep(secret, code, now) {

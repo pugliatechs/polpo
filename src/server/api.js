@@ -1491,7 +1491,7 @@ function createApiRouter(instanceManager, getAuthState, pushManager, outboxManag
     let code = null;
     if (body.answer === 'endorse') {
       // Your own instruction: a fresh authenticator code, never a token.
-      code = endorseGuard.verify(req, body.code);
+      code = endorseGuard.verify(req, body.code, id);
       if (!code.ok) {
         log.warn('Message ' + id + ': approval as the operator\'s instruction refused (' + code.error + ')');
         return res.status(code.status).json({ error: code.error, message: code.message });
@@ -1500,8 +1500,12 @@ function createApiRouter(instanceManager, getAuthState, pushManager, outboxManag
     }
     const out = sessionMessages.decide(id, body.answer, channel, { textSha256: body.textSha256 });
     // The code counts only for an approval that went through: one typed for
-    // a text that changed, or a message already answered, can be used again.
-    if (code && out.ok) endorseGuard.consume(code.step);
+    // a text that changed, or a message already answered, can be used again
+    // for that message, and for no other.
+    if (code) {
+      if (out.ok) endorseGuard.consume(code.step);
+      else endorseGuard.bind(code.step, id);
+    }
     if (!out.ok) {
       const status = out.error === 'message_not_found' ? 404 : out.error === 'invalid_answer' ? 400 : 409;
       return res.status(status).json({ error: out.error, message: out.message });

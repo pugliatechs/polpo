@@ -20,8 +20,9 @@ const {
   createSession,
   setSessionCookie,
   verifyPin,
-  verifyTotp,
+  matchTotpStep,
 } = require('./auth');
+const { EndorseGuard } = require('./endorse-guard');
 const { PushManager } = require('./push');
 const { createHostGuard, isLoopbackHost, parseAllowedHosts } = require('./host-guard');
 const { makeLogger } = require('../util/logger');
@@ -93,6 +94,9 @@ function createServer(options = {}) {
   // Auth state — can be updated after creation (e.g. after tunnel starts)
   const authState = new AuthState(options.auth || {});
   const getAuthState = () => authState;
+  // Shared by the dashboard login and message approvals, so a code used
+  // by one is never good for the other.
+  const endorseGuard = new EndorseGuard({ getAuthState });
 
   // Anyone who can reach the port can drive the agents, so a network
   // address without auth is refused unless the operator said so with
@@ -257,7 +261,10 @@ function createServer(options = {}) {
     if (!code || typeof code !== 'string') {
       return res.status(400).json({ error: 'Missing code' });
     }
-    if (verifyTotp(authState.totpSecret, code)) {
+    const step = matchTotpStep(authState.totpSecret, code);
+    if (step !== null) {
+      // A code typed to log in never approves a message as well.
+      endorseGuard.consume(step);
       const sessionId = createSession(authState);
       const secure = req.secure || req.headers['x-forwarded-proto'] === 'https';
       setSessionCookie(res, sessionId, secure);
@@ -421,6 +428,7 @@ function createServer(options = {}) {
       gatewayApprovals: gatewayApprovals && process.env.POLPO_GATEWAY_SESSION_CONTROL === '1',
       browserGuard,
       screenshotMaxBytes,
+      endorseGuard,
     }));
 
   // Alien Mind handle — declared up here so the gateway router (mounted
@@ -722,6 +730,9 @@ function createServer(options = {}) {
     },
     get hostGuard() {
       return hostGuard;
+    },
+    get endorseGuard() {
+      return endorseGuard;
     },
     host,
     get gateway() {

@@ -263,3 +263,31 @@ describe('polpo server command line', () => {
     assert.match(res.stderr, /Invalid allowed host/);
   });
 });
+
+describe('a code typed to log in', () => {
+  const { generateTotpSecret, computeTotp } = require('../src/server/auth');
+  const secret = generateTotpSecret();
+  let srv;
+  let port;
+  before(async () => {
+    srv = createServer({ port: 0, auth: { token: 'tok', mode: 'paranoid', totpSecret: secret } });
+    port = (await quiet(() => srv.start())).port;
+  });
+  after(async () => { await srv.stop(); });
+
+  it('never approves a message as well', async () => {
+    const code = computeTotp(secret, Math.floor(Date.now() / 30_000));
+    const status = await new Promise((resolve, reject) => {
+      const body = JSON.stringify({ code });
+      const req = http.request({
+        host: '127.0.0.1', port, path: '/api/auth/verify-totp', method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
+      }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+      req.on('error', reject);
+      req.end(body);
+    });
+    assert.equal(status, 200, 'logged in');
+    const out = srv.endorseGuard.verify({ headers: {}, socket: {} }, code, 'msg-1');
+    assert.equal(out.error, 'code_already_used');
+  });
+});

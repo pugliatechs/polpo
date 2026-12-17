@@ -211,14 +211,19 @@ function computeTotp(secret, timeStep) {
 }
 
 function verifyTotp(secret, code) {
+  return matchTotpStep(secret, code) !== null;
+}
+
+/** The 30 s step `code` belongs to, or null when it matches none. */
+function matchTotpStep(secret, code) {
   const now = Math.floor(Date.now() / 30000);
   // ±2 window (150s effective) to account for clock skew and app-switching delay
   for (let i = -2; i <= 2; i++) {
     if (timingSafeEqual(code, computeTotp(secret, now + i))) {
-      return true;
+      return now + i;
     }
   }
-  return false;
+  return null;
 }
 
 function buildTotpUri(secret, label) {
@@ -394,6 +399,7 @@ module.exports = {
   base32Decode,
   computeTotp,
   verifyTotp,
+  matchTotpStep,
   buildTotpUri,
   loadTotpSecret,
   saveTotpSecret,

@@ -227,7 +227,7 @@ describe('EndorseGuard', () => {
   let clock;
   let g;
   // As the route uses it: verify, and count the code once the approval went through.
-  const check = (guard, r, c) => { const v = guard.verify(r, c); if (v.ok) guard.consume(v.step); return v; };
+  const check = (guard, r, c, id) => { const v = guard.verify(r, c, id || 'msg-1'); if (v.ok) guard.consume(v.step); return v; };
   beforeEach(() => {
     clock = { t: T0 + 10_000 };
     const s = state();
@@ -297,6 +297,29 @@ describe('EndorseGuard', () => {
     assert.equal(g.verify(req(), code).error, 'code_already_used');
     g.consume(v.step - 3);
     assert.equal(g.lastStep, v.step, 'consuming an older step changes nothing');
+  });
+
+  it('a code whose approval failed stays good for that message only', () => {
+    const code = computeTotp(secret, step(clock.t));
+    const v = g.verify(req(), code, 'msg-a');
+    assert.equal(v.ok, true);
+    g.bind(v.step, 'msg-a');
+    assert.equal(g.verify(req(), code, 'msg-b').error, 'code_already_used', 'never turned to another message');
+    assert.equal(g.verify(req(), code, 'msg-a').ok, true, 'a retry for the same message needs no new code');
+    g.bind(v.step, 'msg-b');
+    assert.equal(g.verify(req(), code, 'msg-b').error, 'code_already_used', 'the first message keeps it');
+    g.consume(v.step);
+    assert.equal(g.typedFor.size, 0, 'a used code needs no record');
+    assert.equal(g.verify(req(), code, 'msg-a').error, 'code_already_used');
+  });
+
+  it('forgets a failed code once it can no longer match', () => {
+    const v = g.verify(req(), computeTotp(secret, step(clock.t)), 'msg-a');
+    g.bind(v.step, 'msg-a');
+    g.bind(v.step - 5, 'msg-a');
+    clock.t += 3 * 30_000;
+    assert.equal(g.verify(req(), computeTotp(secret, step(clock.t)), 'msg-b').ok, true);
+    assert.equal(g.typedFor.size, 0, 'nothing kept for codes outside the window');
   });
 
   it('wrong codes from this machine never lock out the phone', () => {
@@ -385,6 +408,18 @@ describe('POST /api/messages/:id with endorse', () => {
     const other = t.sm.submit('desk-1', { from: SENDER, text: 'z', client: 'assistant' }).message;
     const reused = await post('/messages/' + other.messageId, { answer: 'endorse', code: c, textSha256: textSha256('z') });
     assert.equal(reused.body.error, 'code_already_used', 'used once it went through');
+  });
+
+  it('a code typed for one message never approves another, even when the first failed', async () => {
+    const a = t.sm.submit('desk-1', { from: SENDER, text: 'a', client: 'assistant' }).message;
+    const b = t.sm.submit('desk-1', { from: SENDER, text: 'b', client: 'assistant' }).message;
+    const c = code();
+    const out = await post('/messages/' + a.messageId, { answer: 'endorse', code: c, textSha256: textSha256('stale') });
+    assert.equal(out.body.error, 'text_changed');
+    const turned = await post('/messages/' + b.messageId, { answer: 'endorse', code: c, textSha256: textSha256('b') });
+    assert.equal(turned.status, 409);
+    assert.equal(turned.body.error, 'code_already_used');
+    assert.equal(t.sm.get(b.messageId).status, 'held');
   });
 
   it('letting it through still works with the agent token (a known gap, docs/security.md)', async () => {
