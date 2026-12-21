@@ -632,6 +632,9 @@ function createGatewayRouter(opts) {
       const out = await sessionControlCtl.takeover(inst.id, {
         heldBy: 'gateway:' + clientLabelFor(req, req.body),
         inheritPermissionMode,
+        // A session only polpo ever drove keeps the mode it ran in, among
+        // the ones a caller may choose.
+        polpoModes: allowedPermissionModes,
         permissionMode,
         serverUrl: 'ws://127.0.0.1:' + req.socket.localPort,
       });
@@ -1054,6 +1057,9 @@ function createGatewayRouter(opts) {
         cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
         heldBy: 'gateway:' + clientLabelFor(req, body),
         inheritPermissionMode,
+        // A session only polpo ever drove keeps the mode it ran in, among
+        // the ones a caller may choose.
+        polpoModes: allowedPermissionModes,
         permissionMode,
         serverUrl: 'ws://127.0.0.1:' + req.socket.localPort,
       });

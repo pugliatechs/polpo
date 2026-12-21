@@ -417,6 +417,25 @@ function lastDeskPermissionMode(entries) {
 }
 
 /**
+ * The permission mode polpo last drove the session in, as recorded on the
+ * prompts it sent (Claude writes the mode on a prompt it was given one
+ * for), or null. Only consulted when the session was never used at the
+ * desk: see _permissionModeFor.
+ *
+ * @returns {?string}
+ */
+function lastPolpoPermissionMode(entries) {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i];
+    if (!e || e.type !== 'user' || e.isSidechain) continue;
+    if (!POLPO_WRITERS.has(e.entrypoint)) continue;
+    if (typeof e.permissionMode !== 'string') continue;
+    return e.permissionMode;
+  }
+  return null;
+}
+
+/**
  * Parse POLPO_GATEWAY_ALLOWED_PERMISSION_MODES: the permission modes a
  * gateway caller may choose for a session it drives. Throws on bypass and
  * on anything unknown, so a typo cannot widen it silently.
@@ -643,10 +662,26 @@ class SessionController {
    * The permission mode to drive a session in: the one it was last used
    * with outside polpo, when the caller may carry it over; otherwise none,
    * and every approval goes to the dashboard.
+   *
+   * `polpoModes` (the gateway passes the modes its host lets a caller
+   * choose) covers a session that was only ever driven by polpo, say one a
+   * gateway caller started in 'auto': with no desk mode recorded at all, it
+   * continues in the mode polpo last drove it in, if that mode is one of
+   * them. Not a raise: it is the mode the session already ran in, and one
+   * the caller could have asked for. A desk mode, even one that is not
+   * carried over (bypassPermissions), always decides instead.
+   *
+   * @param {?string} transcriptPath
+   * @param {boolean} inherit
+   * @param {Set<string>} [polpoModes]
    */
-  _permissionModeFor(transcriptPath, inherit) {
+  _permissionModeFor(transcriptPath, inherit, polpoModes) {
     if (!inherit || !transcriptPath) return null;
-    return sessionPermissionMode(readTranscriptTail(transcriptPath));
+    const entries = readTranscriptTail(transcriptPath);
+    if (lastDeskPermissionMode(entries) !== null) return sessionPermissionMode(entries);
+    if (!(polpoModes instanceof Set) || !polpoModes.size) return null;
+    const mode = lastPolpoPermissionMode(entries);
+    return mode && INHERITABLE_PERMISSION_MODES.has(mode) && polpoModes.has(mode) ? mode : null;
   }
 
   /** Point a running agent at a new permission mode, if it has one. */
@@ -881,6 +916,9 @@ class SessionController {
    * @param {string} [opts.serverUrl]
    * @param {boolean} [opts.inheritPermissionMode] - continue in the
    *   permission mode the session was last used with outside polpo
+   * @param {Set<string>} [opts.polpoModes] - with inheritPermissionMode, a
+   *   session never used at the desk continues in the mode polpo last
+   *   drove it in, if it is one of these (the gateway's allowed modes)
    * @param {string} [opts.permissionMode] - a mode the caller chose
    *   instead ('auto', 'default', ...); the caller checks it is allowed
    * @returns {Promise<{ok: true, instanceId: string, retaken?: boolean} | {ok: false, error: string, message: string}>}
@@ -902,7 +940,7 @@ class SessionController {
       if (!chosen.ok) return chosen;
       mode = chosen.mode;
     } else if (this._guarded(inst)) {
-      mode = this._permissionModeFor(this.transcriptPathFor(inst), o.inheritPermissionMode);
+      mode = this._permissionModeFor(this.transcriptPathFor(inst), o.inheritPermissionMode, o.polpoModes);
     }
     const isolated = this._isolatedMode(mode, o);
     if (!isolated.ok) return isolated;
@@ -963,7 +1001,7 @@ class SessionController {
    *
    * @param {string} sessionId
    * @param {object} [opts] - { name, cwd, agentType, heldBy, serverUrl,
-   *   inheritPermissionMode, permissionMode }, as for takeover
+   *   inheritPermissionMode, polpoModes, permissionMode }, as for takeover
    */
   async resume(sessionId, opts) {
     const o = opts || {};
@@ -988,7 +1026,7 @@ class SessionController {
       if (typeof sessions.findSessionFile === 'function') {
         try { p = sessions.findSessionFile(sessionId) || null; } catch { p = null; }
       }
-      mode = this._permissionModeFor(p, o.inheritPermissionMode);
+      mode = this._permissionModeFor(p, o.inheritPermissionMode, o.polpoModes);
     }
     const isolated = this._isolatedMode(mode, o);
     if (!isolated.ok) return isolated;
@@ -1154,6 +1192,7 @@ module.exports = {
   transcriptActivity,
   sessionPermissionMode,
   lastDeskPermissionMode,
+  lastPolpoPermissionMode,
   deskPermissionModeIn,
   DESK_MODE_SCAN_BYTES,
   parseAllowedPermissionModes,

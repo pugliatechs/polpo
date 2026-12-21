@@ -397,6 +397,33 @@ describe('Gateway: driving live sessions', () => {
       assert.equal(codex.body.error, 'permission_mode_unsupported');
     });
 
+    it('a session only polpo drove keeps its mode on resume and takeover, when the host carries modes over', async () => {
+      fs.writeFileSync(transcript, [
+        { type: 'user', uuid: 'p0', entrypoint: 'sdk-cli', permissionMode: 'auto', message: {} },
+        { type: 'assistant', uuid: 'p1', entrypoint: 'sdk-cli', message: { stop_reason: 'end_turn' } },
+      ].map((e) => JSON.stringify(e)).join('\n') + '\n');
+      ctl = new SessionController({ instanceManager: im, createAgent: agentFactory, sessions: { findSessionFile: (id) => (id === 'sess-1' ? transcript : null) } });
+      h = await startWith(ctl, { allowedPermissionModes: ALLOWED, inheritPermissionMode: true });
+      const r = await post('/v1/sessions/sess-1/resume', { cwd: tmp });
+      assert.equal(r.status, 200);
+      assert.equal(agents[0].opts.claudePermissionMode, 'auto');
+      await new Promise((resolve) => h.server.close(resolve));
+
+      agents = [];
+      ctl = new SessionController({ instanceManager: im, createAgent: agentFactory, sessions: {} });
+      h = await startWith(ctl, { allowedPermissionModes: ALLOWED, inheritPermissionMode: true });
+      const t = await post('/v1/instances/vscode-1/takeover');
+      assert.equal(t.status, 200);
+      assert.equal(t.body.instance.permissionMode, 'auto');
+      await new Promise((resolve) => h.server.close(resolve));
+
+      agents = [];
+      ctl = new SessionController({ instanceManager: im, createAgent: agentFactory, sessions: { findSessionFile: () => transcript } });
+      h = await startWith(ctl, { allowedPermissionModes: ALLOWED });
+      await post('/v1/sessions/sess-1/resume', { cwd: tmp });
+      assert.equal(agents[0].opts.claudePermissionMode, undefined, 'not without POLPO_GATEWAY_INHERIT_PERMISSION_MODE');
+    });
+
     it('changes between turns on a session the caller drives', async () => {
       h = await startWith(ctl, { allowedPermissionModes: ALLOWED });
       assert.equal((await post('/v1/instances/vscode-1/permission-mode', { permissionMode: 'auto' })).body.error, 'takeover_required');

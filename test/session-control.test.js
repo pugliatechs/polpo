@@ -389,6 +389,90 @@ describe('SessionController', () => {
     });
   });
 
+  // A session only polpo ever drove (a gateway caller started it in
+  // 'auto') has no desk prompts: the gateway passes its allowed modes so
+  // the session continues in the mode it ran in.
+  describe('a session only polpo ever drove', () => {
+    const GATEWAY_MODES = new Set(['default', 'auto']);
+    const polpoPrompt = (uuid, mode) => entry(uuid, 'sdk-cli', Object.assign({ type: 'user' }, mode ? { permissionMode: mode } : {}));
+    const ended = (uuid, writer) => entry(uuid, writer || 'sdk-cli', { message: { content: 'x', stop_reason: 'end_turn' } });
+    const resumeWith = (o) => {
+      ctl = new SessionController({
+        instanceManager: im, createAgent: agentFactory, hubPort: 7890,
+        sessions: { findSessionFile: (id) => (id === 'sess-1' ? transcript : null) },
+      });
+      return ctl.resume('sess-1', Object.assign({ cwd: tmp }, o));
+    };
+
+    it('continues in the mode polpo last drove it in', async () => {
+      writeTranscript(transcript, [polpoPrompt('p0', 'auto'), polpoPrompt('p1'), ended('p2')]);
+      const out = await resumeWith({ inheritPermissionMode: true, polpoModes: GATEWAY_MODES });
+      assert.equal(agents[0].opts.claudePermissionMode, 'auto');
+      assert.equal(im.get(out.instanceId).permissionMode, 'auto');
+    });
+
+    it('and at a takeover', async () => {
+      writeTranscript(transcript, [polpoPrompt('p0', 'auto'), ended('p1')]);
+      discovered('idle');
+      const out = await ctl.takeover('vscode-1', { heldBy: 'gateway:openclaw', inheritPermissionMode: true, polpoModes: GATEWAY_MODES });
+      assert.equal(im.get(out.instanceId).permissionMode, 'auto');
+    });
+
+    it('not without the modes: the dashboard and campaigns ask as before', async () => {
+      writeTranscript(transcript, [polpoPrompt('p0', 'auto'), ended('p1')]);
+      await resumeWith({ inheritPermissionMode: true });
+      assert.equal(agents[0].opts.claudePermissionMode, undefined);
+    });
+
+    it('not when the host does not carry modes over', async () => {
+      writeTranscript(transcript, [polpoPrompt('p0', 'auto'), ended('p1')]);
+      await resumeWith({ polpoModes: GATEWAY_MODES });
+      assert.equal(agents[0].opts.claudePermissionMode, undefined);
+    });
+
+    it('only a mode the caller could have chosen', async () => {
+      writeTranscript(transcript, [polpoPrompt('p0', 'acceptEdits'), ended('p1')]);
+      await resumeWith({ inheritPermissionMode: true, polpoModes: GATEWAY_MODES });
+      assert.equal(agents[0].opts.claudePermissionMode, undefined);
+    });
+
+    it('never bypassPermissions, whatever the list holds', async () => {
+      writeTranscript(transcript, [polpoPrompt('p0', 'bypassPermissions'), ended('p1')]);
+      await resumeWith({ inheritPermissionMode: true, polpoModes: new Set(['auto', 'bypassPermissions']) });
+      assert.equal(agents[0].opts.claudePermissionMode, undefined);
+    });
+
+    it('the last mode counts: back to default means none', async () => {
+      writeTranscript(transcript, [polpoPrompt('p0', 'auto'), polpoPrompt('p1', 'default'), ended('p2')]);
+      await resumeWith({ inheritPermissionMode: true, polpoModes: GATEWAY_MODES });
+      assert.equal(agents[0].opts.claudePermissionMode, undefined);
+    });
+
+    it('a mode from a subagent never counts', async () => {
+      writeTranscript(transcript, [polpoPrompt('p0'), entry('s0', 'sdk-cli', { type: 'user', isSidechain: true, permissionMode: 'auto' }), ended('p1')]);
+      await resumeWith({ inheritPermissionMode: true, polpoModes: GATEWAY_MODES });
+      assert.equal(agents[0].opts.claudePermissionMode, undefined);
+    });
+
+    it('a desk mode always decides, even one never carried over', async () => {
+      writeTranscript(transcript, [
+        entry('v0', 'claude-vscode', { type: 'user', permissionMode: 'bypassPermissions' }),
+        polpoPrompt('p0', 'auto'), ended('p1'),
+      ]);
+      await resumeWith({ inheritPermissionMode: true, polpoModes: GATEWAY_MODES });
+      assert.equal(agents[0].opts.claudePermissionMode, undefined, 'bypass at the desk: polpo asks');
+    });
+
+    it('the desk mode wins over a later polpo one', async () => {
+      writeTranscript(transcript, [
+        entry('v0', 'claude-vscode', { type: 'user', permissionMode: 'acceptEdits' }),
+        polpoPrompt('p0', 'auto'), ended('p1'),
+      ]);
+      await resumeWith({ inheritPermissionMode: true, polpoModes: new Set(['default', 'auto', 'acceptEdits']) });
+      assert.equal(agents[0].opts.claudePermissionMode, 'acceptEdits');
+    });
+  });
+
   // A campaign's session must not load the desk's settings files: their
   // allow rules ran git push and ssh without polpo seeing them.
   describe('settings files', () => {
